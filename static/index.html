@@ -1,0 +1,703 @@
+<!DOCTYPE html>
+<html lang="en" class="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Codebase RAG Assistant</title>
+  
+  <!-- Fonts: Fraunces (Editorial Serif), Inter (Clean Sans), JetBrains Mono (Code) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600;9..144,700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  
+  <!-- Highlight.js CSS Theme -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/base16/coffee.min.css">
+  
+  <!-- Tailwind CSS via CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            serif: ['Fraunces', 'Georgia', 'serif'],
+            sans: ['Inter', 'system-ui', 'sans-serif'],
+            mono: ['JetBrains Mono', 'monospace'],
+          },
+          colors: {
+            coffee: {
+              50: '#FDFBF7',
+              100: '#F5EFE6',
+              200: '#EFE6D8',
+              300: '#D9C9B4',
+              400: '#B8A898',
+              500: '#A9744F',
+              600: '#6F4E37',
+              700: '#583E2B',
+              800: '#3B2E25',
+              900: '#2B1B12',
+              950: '#18120E',
+            },
+            sage: {
+              500: '#4A6B53',
+              100: '#E3EDE5',
+              900: '#1C2E21',
+            },
+            brick: {
+              500: '#8C3A36',
+              100: '#F7E4E2',
+              900: '#381614',
+            }
+          }
+        }
+      }
+    }
+  </script>
+
+  <!-- React 18 & Babel Standalone CDN -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  
+  <!-- Highlight.js & Marked.js CDN -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/javascript.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/typescript.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.0/marked.min.js"></script>
+
+  <style>
+    /* Warm Coffee Shop Styling Rules */
+    html.light {
+      background-color: #F5EFE6;
+      color: #2B1B12;
+    }
+    html.dark {
+      background-color: #18120E;
+      color: #EDE3D3;
+    }
+    
+    .custom-scrollbar::-webkit-scrollbar {
+      width: 5px;
+      height: 5px;
+    }
+    .light .custom-scrollbar::-webkit-scrollbar-track {
+      background: #EFE6D8;
+    }
+    .light .custom-scrollbar::-webkit-scrollbar-thumb {
+      background: #D9C9B4;
+      border-radius: 2px;
+    }
+    .dark .custom-scrollbar::-webkit-scrollbar-track {
+      background: #241C16;
+    }
+    .dark .custom-scrollbar::-webkit-scrollbar-thumb {
+      background: #3B2E25;
+      border-radius: 2px;
+    }
+
+    /* Sepia / Coffeehouse Code Highlight Overrides */
+    .light code.hljs {
+      background-color: #FAF6F0 !important;
+      color: #3B2E25 !important;
+      border: 1px solid #D9C9B4;
+      border-radius: 4px;
+    }
+    .dark code.hljs {
+      background-color: #130E0B !important;
+      color: #EDE3D3 !important;
+      border: 1px solid #3B2E25;
+      border-radius: 4px;
+    }
+
+    .hljs-keyword, .hljs-selector-tag { color: #6F4E37 !important; font-weight: 600; }
+    .dark .hljs-keyword, .dark .hljs-selector-tag { color: #D49B6A !important; }
+    
+    .hljs-string, .hljs-title { color: #4A6B53 !important; }
+    .dark .hljs-string, .dark .hljs-title { color: #8BAE94 !important; }
+
+    .hljs-comment { color: #9E8C7C !important; font-style: italic; }
+    .dark .hljs-comment { color: #7C6C5E !important; }
+
+    .hljs-function, .hljs-number { color: #8C3A36 !important; }
+    .dark .hljs-function, .dark .hljs-number { color: #D97E7A !important; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col font-sans transition-colors duration-200">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef } = React;
+
+    // Line-art Coffee Cup Logo Component
+    const CoffeeCupLogo = () => (
+      <svg class="w-6 h-6 stroke-current fill-none" viewBox="0 0 24 24" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M17 8h1a4 4 0 1 1 0 8h-1"/>
+        <path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V8z"/>
+        <line x1="6" y1="2" x2="6" y2="4"/>
+        <line x1="10" y1="2" x2="10" y2="4"/>
+        <line x1="14" y1="2" x2="14" y2="4"/>
+      </svg>
+    );
+
+    // Museum Placard Style Retrieval Badge
+    const StrategyPlacard = ({ strategy, note }) => {
+      const getStyle = (strat) => {
+        switch (strat?.toLowerCase()) {
+          case 'symbol':
+            return 'border-coffee-600 dark:border-coffee-400 text-coffee-700 dark:text-coffee-300 bg-coffee-100/60 dark:bg-coffee-900/60';
+          case 'module':
+            return 'border-amber-700 dark:border-amber-500 text-amber-900 dark:text-amber-300 bg-amber-100/60 dark:bg-amber-950/60';
+          case 'dependency':
+            return 'border-brick-500 dark:border-brick-500 text-brick-500 dark:text-brick-100 bg-brick-100/60 dark:bg-brick-900/60';
+          case 'conceptual':
+          default:
+            return 'border-coffee-500 text-coffee-600 dark:text-coffee-300 bg-coffee-200/50 dark:bg-coffee-800/50';
+        }
+      };
+
+      const labels = {
+        symbol: 'SYMBOL LOOKUP',
+        module: 'MODULE ASSEMBLY',
+        dependency: 'CALL GRAPH DEPENDENCY',
+        conceptual: 'HYBRID CONCEPTUAL',
+      };
+
+      const label = labels[strategy?.toLowerCase()] || 'HYBRID CONCEPTUAL';
+
+      return (
+        <span 
+          title={note || ''} 
+          class={`font-mono text-[10px] tracking-widest uppercase px-2.5 py-0.5 border rounded-sm font-medium ${getStyle(strategy)}`}
+        >
+          [{label}]
+        </span>
+      );
+    };
+
+    // Code Chunk Citation Card
+    const CodeChunkCard = ({ chunk, defaultExpanded = false }) => {
+      const [expanded, setExpanded] = useState(defaultExpanded);
+      const [copied, setCopied] = useState(false);
+      const codeRef = useRef(null);
+
+      const meta = chunk.metadata || {};
+      const filePath = meta.file_path || 'unknown';
+      const startLine = meta.start_line || 1;
+      const endLine = meta.end_line || 1;
+      const symbolPath = meta.symbol_path || meta.symbol_name || '';
+
+      useEffect(() => {
+        if (expanded && codeRef.current) {
+          hljs.highlightElement(codeRef.current);
+        }
+      }, [expanded, chunk.code]);
+
+      const handleCopy = (e) => {
+        e.stopPropagation();
+        navigator.clipboard.writeText(chunk.code);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2000);
+      };
+
+      return (
+        <div class="border border-coffee-300 dark:border-coffee-800 rounded bg-coffee-50 dark:bg-[#1C1510] transition-colors">
+          <div 
+            onClick={() => setExpanded(!expanded)} 
+            class="px-3.5 py-2 bg-coffee-200/60 dark:bg-coffee-900/40 flex items-center justify-between cursor-pointer select-none border-b border-coffee-300/80 dark:border-coffee-800/80 text-xs"
+          >
+            <div class="flex items-center gap-2 font-mono overflow-hidden">
+              <span class="text-coffee-600 dark:text-coffee-400 font-medium">
+                {expanded ? '[-]' : '[+]'}
+              </span>
+              <span class="text-coffee-900 dark:text-coffee-100 font-semibold hover:underline">
+                {filePath}:{startLine}-{endLine}
+              </span>
+              {symbolPath && (
+                <span class="text-[11px] text-coffee-600 dark:text-coffee-400 bg-coffee-100 dark:bg-coffee-950 px-1.5 py-0.5 rounded border border-coffee-300 dark:border-coffee-800">
+                  {symbolPath}
+                </span>
+              )}
+            </div>
+            
+            <div class="flex items-center gap-3">
+              {chunk.score !== undefined && (
+                <span class="text-[10px] font-mono text-coffee-600 dark:text-coffee-400">
+                  score: {typeof chunk.score === 'number' ? chunk.score.toFixed(2) : chunk.score}
+                </span>
+              )}
+              <button 
+                onClick={handleCopy}
+                class="text-[11px] font-mono text-coffee-700 dark:text-coffee-300 hover:text-coffee-900 dark:hover:text-white px-2 py-0.5 rounded bg-coffee-200 dark:bg-coffee-800 border border-coffee-300 dark:border-coffee-700 transition"
+              >
+                {copied ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+          </div>
+
+          {expanded && (
+            <div class="p-3 font-mono text-xs overflow-x-auto custom-scrollbar">
+              <pre class="m-0"><code ref={codeRef} class={`language-${meta.language || 'python'}`}>{chunk.code}</code></pre>
+            </div>
+          )}
+        </div>
+      );
+    };
+
+    // Main Editorial App Component
+    const App = () => {
+      const [isDark, setIsDark] = useState(false);
+      const [inputMode, setInputMode] = useState('path');
+      const [repoUrl, setRepoUrl] = useState('');
+      const [repoPath, setRepoPath] = useState('./examples/sample_repo');
+      const [persistDir, setPersistDir] = useState('./chroma_db');
+      
+      const [indexing, setIndexing] = useState(false);
+      const [jobId, setJobId] = useState(null);
+      const [jobStatus, setJobStatus] = useState(null);
+      const [indexError, setIndexError] = useState(null);
+
+      const [question, setQuestion] = useState('');
+      const [topK, setTopK] = useState(6);
+      const [asking, setAsking] = useState(false);
+      const [messages, setMessages] = useState([]);
+      const messagesEndRef = useRef(null);
+
+      // Handle Theme Toggle
+      useEffect(() => {
+        const root = document.documentElement;
+        if (isDark) {
+          root.classList.add('dark');
+          root.classList.remove('light');
+        } else {
+          root.classList.add('light');
+          root.classList.remove('dark');
+        }
+      }, [isDark]);
+
+      // Poll indexing job status
+      useEffect(() => {
+        let interval = null;
+        if (indexing && jobId) {
+          interval = setInterval(async () => {
+            try {
+              const res = await fetch(`/api/index/${jobId}/status`);
+              const data = await res.json();
+              setJobStatus(data);
+
+              if (data.status === 'completed') {
+                setIndexing(false);
+                clearInterval(interval);
+              } else if (data.status === 'failed') {
+                setIndexing(false);
+                setIndexError(data.error || 'Indexing failed');
+                clearInterval(interval);
+              }
+            } catch (err) {
+              console.error('Error polling status:', err);
+            }
+          }, 1000);
+        }
+        return () => {
+          if (interval) clearInterval(interval);
+        };
+      }, [indexing, jobId]);
+
+      useEffect(() => {
+        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      }, [messages, asking]);
+
+      const handleStartIndexing = async (e) => {
+        e.preventDefault();
+        setIndexing(true);
+        setIndexError(null);
+        setJobStatus({ status: 'starting', file_count: 0, chunk_count: 0 });
+
+        const body = {
+          repo_url: inputMode === 'url' ? repoUrl.trim() : null,
+          repo_path: inputMode === 'path' ? repoPath.trim() : null,
+          persist_dir: persistDir.trim() || './chroma_db',
+        };
+
+        try {
+          const res = await fetch('/api/index', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          if (!res.ok) {
+            const errData = await res.json();
+            throw new Error(errData.detail || 'Failed to trigger indexing');
+          }
+          const data = await res.json();
+          setJobId(data.job_id);
+        } catch (err) {
+          setIndexing(false);
+          setIndexError(err.message);
+        }
+      };
+
+      const handleAsk = async (e) => {
+        if (e) e.preventDefault();
+        if (!question.trim() || asking) return;
+
+        const qText = question.trim();
+        setQuestion('');
+
+        const newMsg = { id: Date.now(), role: 'user', text: qText };
+        setMessages((prev) => [...prev, newMsg]);
+        setAsking(true);
+
+        try {
+          const res = await fetch('/api/ask', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              question: qText,
+              persist_dir: persistDir.trim() || './chroma_db',
+              top_k: topK,
+            }),
+          });
+
+          if (!res.ok) {
+            const errData = await res.json();
+            throw new Error(errData.detail || 'Failed to answer question');
+          }
+
+          const data = await res.json();
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: Date.now() + 1,
+              role: 'assistant',
+              text: data.answer,
+              strategy: data.retrieval_strategy,
+              note: data.note,
+              chunks: data.chunks || [],
+            },
+          ]);
+        } catch (err) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: Date.now() + 1,
+              role: 'assistant',
+              text: `Error: ${err.message}`,
+              isError: true,
+            },
+          ]);
+        } finally {
+          setAsking(false);
+        }
+      };
+
+      return (
+        <div class="flex-1 flex flex-col max-w-7xl w-full mx-auto p-4 md:p-8 gap-8">
+          
+          {/* Header */}
+          <header class="flex flex-col md:flex-row md:items-end justify-between border-b border-coffee-300 dark:border-coffee-800 pb-6 gap-4">
+            <div class="flex items-start gap-3">
+              <div class="p-2.5 rounded bg-coffee-600 text-coffee-50 dark:bg-coffee-500 dark:text-coffee-950 mt-1">
+                <CoffeeCupLogo />
+              </div>
+              <div>
+                <h1 class="font-serif text-2xl md:text-3xl font-bold tracking-tight text-coffee-900 dark:text-coffee-100">
+                  Codebase RAG Assistant
+                </h1>
+                <p class="text-xs font-mono text-coffee-600 dark:text-coffee-400 mt-0.5">
+                  AST-Structured Code Retrieval &bull; Call Graph Context &bull; Hybrid Search
+                </p>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-4">
+              <div class="font-mono text-xs text-coffee-700 dark:text-coffee-300 bg-coffee-200/70 dark:bg-coffee-900/60 px-3 py-1.5 rounded border border-coffee-300 dark:border-coffee-800">
+                Vector DB: <span class="font-semibold text-coffee-900 dark:text-coffee-100">{persistDir}</span>
+              </div>
+              
+              <button 
+                onClick={() => setIsDark(!isDark)}
+                class="font-mono text-xs text-coffee-700 dark:text-coffee-300 border border-coffee-300 dark:border-coffee-700 hover:bg-coffee-200 dark:hover:bg-coffee-800 px-3 py-1.5 rounded transition"
+              >
+                {isDark ? 'Light Roast' : 'Dark Roast'}
+              </button>
+            </div>
+          </header>
+
+          {/* Asymmetric 2-Column Editorial Grid */}
+          <div class="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-8">
+            
+            {/* Left Sidebar: Repository Indexing Panel (col-span-4) */}
+            <div class="lg:col-span-4 flex flex-col gap-6">
+              <div class="bg-coffee-200/50 dark:bg-[#241C16] border border-coffee-300 dark:border-coffee-800 rounded p-6 shadow-none">
+                <h2 class="font-serif text-lg font-bold text-coffee-900 dark:text-coffee-100 mb-1">
+                  Repository Indexer
+                </h2>
+                <p class="text-xs text-coffee-600 dark:text-coffee-400 mb-5 leading-relaxed">
+                  Parse AST nodes (functions, classes) and store embeddings into persistent vector memory.
+                </p>
+
+                <form onSubmit={handleStartIndexing} class="flex flex-col gap-4">
+                  <div class="flex border-b border-coffee-300 dark:border-coffee-800 text-xs font-mono mb-1">
+                    <button
+                      type="button"
+                      onClick={() => setInputMode('path')}
+                      class={`pb-2 px-3 border-b-2 font-medium transition ${inputMode === 'path' ? 'border-coffee-600 dark:border-coffee-500 text-coffee-900 dark:text-coffee-100' : 'border-transparent text-coffee-600 dark:text-coffee-400'}`}
+                    >
+                      Local Path
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setInputMode('url')}
+                      class={`pb-2 px-3 border-b-2 font-medium transition ${inputMode === 'url' ? 'border-coffee-600 dark:border-coffee-500 text-coffee-900 dark:text-coffee-100' : 'border-transparent text-coffee-600 dark:text-coffee-400'}`}
+                    >
+                      GitHub Repository URL
+                    </button>
+                  </div>
+
+                  {inputMode === 'path' ? (
+                    <div>
+                      <label class="block text-xs font-mono text-coffee-700 dark:text-coffee-300 mb-1">Target Directory</label>
+                      <input
+                        type="text"
+                        value={repoPath}
+                        onChange={(e) => setRepoPath(e.target.value)}
+                        placeholder="./examples/sample_repo"
+                        class="w-full bg-coffee-50 dark:bg-[#140E0A] border border-coffee-300 dark:border-coffee-800 rounded px-3 py-2 text-xs font-mono text-coffee-900 dark:text-coffee-100 focus:outline-none focus:border-coffee-600 transition"
+                      />
+                    </div>
+                  ) : (
+                    <div>
+                      <label class="block text-xs font-mono text-coffee-700 dark:text-coffee-300 mb-1">Git Clone URL</label>
+                      <input
+                        type="text"
+                        value={repoUrl}
+                        onChange={(e) => setRepoUrl(e.target.value)}
+                        placeholder="https://github.com/psf/requests"
+                        class="w-full bg-coffee-50 dark:bg-[#140E0A] border border-coffee-300 dark:border-coffee-800 rounded px-3 py-2 text-xs font-mono text-coffee-900 dark:text-coffee-100 focus:outline-none focus:border-coffee-600 transition"
+                      />
+                    </div>
+                  )}
+
+                  <div>
+                    <label class="block text-xs font-mono text-coffee-700 dark:text-coffee-300 mb-1">Chroma Persistence Dir</label>
+                    <input
+                      type="text"
+                      value={persistDir}
+                      onChange={(e) => setPersistDir(e.target.value)}
+                      placeholder="./chroma_db"
+                      class="w-full bg-coffee-50 dark:bg-[#140E0A] border border-coffee-300 dark:border-coffee-800 rounded px-3 py-2 text-xs font-mono text-coffee-900 dark:text-coffee-100 focus:outline-none focus:border-coffee-600 transition"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={indexing}
+                    class={`w-full py-2.5 px-4 rounded text-xs font-semibold text-coffee-50 dark:text-coffee-950 transition ${
+                      indexing 
+                        ? 'bg-coffee-600/60 dark:bg-coffee-500/60 cursor-not-allowed' 
+                        : 'bg-coffee-600 hover:bg-coffee-700 dark:bg-coffee-500 dark:hover:bg-coffee-400'
+                    }`}
+                  >
+                    {indexing ? 'Indexing AST Nodes...' : 'Index Repository'}
+                  </button>
+                </form>
+
+                {/* Status Indicator */}
+                {jobStatus && (
+                  <div class="mt-5 pt-4 border-t border-coffee-300 dark:border-coffee-800 font-mono text-xs">
+                    <div class="flex items-center justify-between mb-3">
+                      <span class="text-coffee-600 dark:text-coffee-400">Status:</span>
+                      <span class={`uppercase tracking-wider font-semibold ${
+                        jobStatus.status === 'completed' ? 'text-sage-500 dark:text-sage-500' :
+                        jobStatus.status === 'failed' ? 'text-brick-500 dark:text-brick-500' : 'text-coffee-600 dark:text-coffee-400 animate-pulse'
+                      }`}>
+                        [{jobStatus.status}]
+                      </span>
+                    </div>
+
+                    <div class="grid grid-cols-2 gap-2 text-center">
+                      <div class="bg-coffee-50 dark:bg-[#140E0A] p-2.5 rounded border border-coffee-300 dark:border-coffee-800">
+                        <div class="text-base font-bold text-coffee-900 dark:text-coffee-100">{jobStatus.file_count || 0}</div>
+                        <div class="text-[10px] text-coffee-600 dark:text-coffee-400 uppercase tracking-wider">Source Files</div>
+                      </div>
+                      <div class="bg-coffee-50 dark:bg-[#140E0A] p-2.5 rounded border border-coffee-300 dark:border-coffee-800">
+                        <div class="text-base font-bold text-coffee-900 dark:text-coffee-100">{jobStatus.chunk_count || 0}</div>
+                        <div class="text-[10px] text-coffee-600 dark:text-coffee-400 uppercase tracking-wider">AST Chunks</div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {indexError && (
+                  <div class="mt-4 p-3 bg-brick-100 dark:bg-brick-900/60 border border-brick-500 rounded text-xs text-brick-500 font-mono">
+                    Error: {indexError}
+                  </div>
+                )}
+              </div>
+
+              {/* Museum Style Example Queries List */}
+              <div class="bg-coffee-200/50 dark:bg-[#241C16] border border-coffee-300 dark:border-coffee-800 rounded p-6">
+                <h3 class="font-serif text-sm font-bold text-coffee-900 dark:text-coffee-100 mb-3">
+                  Sample Queries
+                </h3>
+                <div class="flex flex-col gap-2 font-mono text-xs">
+                  <button 
+                    onClick={() => setQuestion('Where is authentication handled?')}
+                    class="text-left text-coffee-700 dark:text-coffee-300 hover:text-coffee-900 dark:hover:text-white bg-coffee-50 dark:bg-[#140E0A] border border-coffee-300 dark:border-coffee-800 hover:border-coffee-400 p-2.5 rounded transition"
+                  >
+                    "Where is authentication handled?"
+                  </button>
+                  <button 
+                    onClick={() => setQuestion('explain validate_session_token')}
+                    class="text-left text-coffee-700 dark:text-coffee-300 hover:text-coffee-900 dark:hover:text-white bg-coffee-50 dark:bg-[#140E0A] border border-coffee-300 dark:border-coffee-800 hover:border-coffee-400 p-2.5 rounded transition"
+                  >
+                    "explain validate_session_token"
+                  </button>
+                  <button 
+                    onClick={() => setQuestion('what calls validate_session_token')}
+                    class="text-left text-coffee-700 dark:text-coffee-300 hover:text-coffee-900 dark:hover:text-white bg-coffee-50 dark:bg-[#140E0A] border border-coffee-300 dark:border-coffee-800 hover:border-coffee-400 p-2.5 rounded transition"
+                  >
+                    "what calls validate_session_token"
+                  </button>
+                  <button 
+                    onClick={() => setQuestion('explain the logic in auth/session.py')}
+                    class="text-left text-coffee-700 dark:text-coffee-300 hover:text-coffee-900 dark:hover:text-white bg-coffee-50 dark:bg-[#140E0A] border border-coffee-300 dark:border-coffee-800 hover:border-coffee-400 p-2.5 rounded transition"
+                  >
+                    "explain the logic in auth/session.py"
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Right Panel: Chat & Retrieval Feed (col-span-8) */}
+            <div class="lg:col-span-8 flex flex-col bg-coffee-200/50 dark:bg-[#241C16] border border-coffee-300 dark:border-coffee-800 rounded h-[700px] overflow-hidden">
+              
+              {/* Feed Header */}
+              <div class="px-6 py-4 border-b border-coffee-300 dark:border-coffee-800 flex items-center justify-between bg-coffee-100/50 dark:bg-coffee-950/30">
+                <h2 class="font-serif text-base font-bold text-coffee-900 dark:text-coffee-100">
+                  Retrieval & Synthesis Feed
+                </h2>
+                <div class="flex items-center gap-2 text-xs font-mono text-coffee-600 dark:text-coffee-400">
+                  <span>top_k context:</span>
+                  <select 
+                    value={topK} 
+                    onChange={(e) => setTopK(Number(e.target.value))}
+                    class="bg-coffee-50 dark:bg-[#140E0A] border border-coffee-300 dark:border-coffee-800 rounded px-2 py-1 text-xs text-coffee-900 dark:text-coffee-100 focus:outline-none"
+                  >
+                    <option value={4}>4</option>
+                    <option value={6}>6</option>
+                    <option value={10}>10</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Chat Stream */}
+              <div class="flex-1 p-6 overflow-y-auto custom-scrollbar flex flex-col gap-6">
+                {messages.length === 0 ? (
+                  <div class="h-full flex flex-col items-center justify-center text-center py-12 px-4">
+                    <div class="p-4 rounded-full bg-coffee-200 dark:bg-coffee-900 border border-coffee-300 dark:border-coffee-800 text-coffee-700 dark:text-coffee-300 mb-4">
+                      <CoffeeCupLogo />
+                    </div>
+                    <h3 class="font-serif text-lg font-bold text-coffee-900 dark:text-coffee-100 mb-1">
+                      Ready for Retrieval Questions
+                    </h3>
+                    <p class="text-xs text-coffee-600 dark:text-coffee-400 max-w-md leading-relaxed">
+                      Index a repository using the panel on the left, then ask questions about functions, call relationships, or module logic.
+                    </p>
+                  </div>
+                ) : (
+                  messages.map((msg) => (
+                    <div key={msg.id} class={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
+                      {msg.role === 'user' ? (
+                        <div class="bg-coffee-600 text-coffee-50 dark:bg-coffee-500 dark:text-coffee-950 text-xs font-mono px-4 py-3 rounded max-w-xl">
+                          {msg.text}
+                        </div>
+                      ) : (
+                        <div class="w-full bg-coffee-50 dark:bg-[#1C1510] border border-coffee-300 dark:border-coffee-800 rounded p-6 flex flex-col gap-4">
+                          
+                          {/* Assistant Header & Museum Strategy Placard */}
+                          <div class="flex items-center justify-between border-b border-coffee-300/80 dark:border-coffee-800/80 pb-3">
+                            <div class="flex items-center gap-3">
+                              <span class="font-serif text-sm font-bold text-coffee-900 dark:text-coffee-100">
+                                Assistant Synthesis
+                              </span>
+                              {msg.strategy && <StrategyPlacard strategy={msg.strategy} note={msg.note} />}
+                            </div>
+                            {msg.chunks && (
+                              <span class="text-xs font-mono text-coffee-600 dark:text-coffee-400">
+                                {msg.chunks.length} chunks retrieved
+                              </span>
+                            )}
+                          </div>
+
+                          {/* Answer Content */}
+                          <div 
+                            class="text-sm text-coffee-900 dark:text-coffee-100 leading-relaxed prose max-w-none"
+                            dangerouslySetInnerHTML={{ __html: marked.parse(msg.text) }}
+                          />
+
+                          {/* Code Chunk Citations List */}
+                          {msg.chunks && msg.chunks.length > 0 && (
+                            <div class="mt-3 pt-4 border-t border-coffee-300/80 dark:border-coffee-800/80">
+                              <div class="text-xs font-serif font-bold text-coffee-900 dark:text-coffee-100 mb-3 flex items-center justify-between">
+                                <span>Retrieved Code Citations</span>
+                                <span class="text-[11px] font-mono font-normal text-coffee-600 dark:text-coffee-400">
+                                  Click file path header to expand code
+                                </span>
+                              </div>
+                              <div class="flex flex-col gap-3">
+                                {msg.chunks.map((c, i) => (
+                                  <CodeChunkCard key={c.id || i} chunk={c} defaultExpanded={i === 0} />
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+
+                {asking && (
+                  <div class="font-mono text-xs text-coffee-700 dark:text-coffee-300 bg-coffee-200/60 dark:bg-coffee-900/60 border border-coffee-300 dark:border-coffee-800 px-4 py-3 rounded w-fit animate-pulse">
+                    Classifying query & executing hybrid retrieval...
+                  </div>
+                )}
+                <div ref={messagesEndRef} />
+              </div>
+
+              {/* Input Form */}
+              <form onSubmit={handleAsk} class="p-4 border-t border-coffee-300 dark:border-coffee-800 bg-coffee-100/50 dark:bg-coffee-950/30 flex gap-3">
+                <input
+                  type="text"
+                  value={question}
+                  onChange={(e) => setQuestion(e.target.value)}
+                  placeholder="Ask a question (e.g. 'Where is authentication handled?')..."
+                  class="flex-1 bg-coffee-50 dark:bg-[#140E0A] border border-coffee-300 dark:border-coffee-800 rounded px-4 py-3 text-xs font-mono text-coffee-900 dark:text-coffee-100 focus:outline-none focus:border-coffee-600 transition"
+                />
+                <button
+                  type="submit"
+                  disabled={asking || !question.trim()}
+                  class={`px-6 py-3 rounded text-xs font-semibold font-mono text-coffee-50 dark:text-coffee-950 transition ${
+                    asking || !question.trim()
+                      ? 'bg-coffee-600/50 dark:bg-coffee-500/50 cursor-not-allowed'
+                      : 'bg-coffee-600 hover:bg-coffee-700 dark:bg-coffee-500 dark:hover:bg-coffee-400'
+                  }`}
+                >
+                  Send Query
+                </button>
+              </form>
+
+            </div>
+
+          </div>
+        </div>
+      );
+    };
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>

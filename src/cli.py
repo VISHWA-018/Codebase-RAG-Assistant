@@ -1,5 +1,5 @@
 """
-Command-line interface for the Codebase RAG Assistant.
+Command-line interface for CodeMind AI (Codebase RAG Assistant).
 
 Usage:
     python -m src.cli index --repo-url https://github.com/org/repo --persist-dir ./chroma_db
@@ -10,52 +10,44 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import pickle
 import sys
 from pathlib import Path
 
+from src.config import CLONED_REPOS_DIR, validate_persist_dir, validate_repo_path
 from src.indexing.embeddings import get_embedding_backend
 from src.indexing.pipeline import build_index
 from src.indexing.vector_store import VectorStore
 from src.ingestion.repo_loader import clone_repo
 from src.retrieval.retriever import HybridRetriever
 from src.retrieval.symbol_index import SymbolIndex
+from src.storage.index_store import index_exists, load_chunks
 from src.synthesis.llm import synthesize_answer
-
-CHUNKS_CACHE_NAME = "chunks.pkl"
 
 
 def cmd_index(args: argparse.Namespace) -> None:
     if args.repo_url:
-        repo_root = clone_repo(args.repo_url, Path("./_cloned_repos"))
+        repo_root = clone_repo(args.repo_url, CLONED_REPOS_DIR)
         repo_name = repo_root.name
     elif args.repo_path:
-        repo_root = Path(args.repo_path).resolve()
+        repo_root = validate_repo_path(args.repo_path)
         repo_name = repo_root.name
     else:
         print("Provide either --repo-url or --repo-path", file=sys.stderr)
         sys.exit(1)
 
-    persist_dir = Path(args.persist_dir)
+    persist_dir = validate_persist_dir(args.persist_dir)
     persist_dir.mkdir(parents=True, exist_ok=True)
 
-    _store, chunks = build_index(repo_root, repo_name, str(persist_dir))
-
-    # Cache the parsed chunks so `ask` can rebuild the BM25 symbol index
-    # without re-parsing the whole repo every time.
-    with open(persist_dir / CHUNKS_CACHE_NAME, "wb") as f:
-        pickle.dump(chunks, f)
+    build_index(repo_root, repo_name, str(persist_dir))
 
 
 def cmd_ask(args: argparse.Namespace) -> None:
-    persist_dir = Path(args.persist_dir)
-    chunks_cache = persist_dir / CHUNKS_CACHE_NAME
-    if not chunks_cache.exists():
+    persist_dir = validate_persist_dir(args.persist_dir)
+    if not index_exists(persist_dir):
         print(f"No index found at {persist_dir}. Run `index` first.", file=sys.stderr)
         sys.exit(1)
 
-    with open(chunks_cache, "rb") as f:
-        chunks = pickle.load(f)
+    chunks = load_chunks(persist_dir)
 
     embedder = get_embedding_backend()
     store = VectorStore(persist_dir=str(persist_dir), embedding_backend=embedder)
@@ -80,7 +72,7 @@ def cmd_ask(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Codebase RAG Assistant")
+    parser = argparse.ArgumentParser(description="CodeMind AI — Codebase RAG Assistant")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     index_parser = subparsers.add_parser("index", help="Index a repository")

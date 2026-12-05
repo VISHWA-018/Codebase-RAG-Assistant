@@ -3,12 +3,12 @@ Synthesis: turn retrieved chunks + the user's question into a grounded answer.
 
 Uses the Anthropic API (Claude) by default. The prompt requires the model to
 cite file:line for every claim and to distinguish "what the code does" from
-"my inference about intent" — see Section 7 of the spec.
+"my inference about intent".
 """
 
 from __future__ import annotations
 
-import os
+import src.config  # noqa: F401 - loads .env
 
 SYSTEM_PROMPT = """You are a senior engineer explaining a codebase to a teammate.
 You will be given the developer's question and a set of retrieved code chunks,
@@ -41,7 +41,7 @@ def _format_chunks_for_prompt(chunks: list[dict]) -> str:
 def synthesize_answer(question: str, retrieved_chunks: list[dict], model: str = "claude-sonnet-4-6") -> str:
     import anthropic
 
-    client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY from env
+    client = anthropic.Anthropic()
     context_block = _format_chunks_for_prompt(retrieved_chunks)
 
     user_message = f"""Question: {question}
@@ -59,3 +59,12 @@ Answer the question using only the chunks above."""
         messages=[{"role": "user", "content": user_message}],
     )
     return "".join(block.text for block in response.content if hasattr(block, "text"))
+
+
+def explain_code_target(target_label: str, chunks: list[dict], model: str = "claude-sonnet-4-6") -> str:
+    """Generate a structured explanation for a selected file/symbol using Claude."""
+    question = (
+        f"Explain `{target_label}` in detail: its responsibilities, inputs/outputs, "
+        f"key control flow, dependencies, and any potential edge cases."
+    )
+    return synthesize_answer(question, chunks, model=model)

@@ -5,6 +5,7 @@ dependency/call graph -> embeddings -> vector store + safe JSON metadata.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from src.indexing.embeddings import get_embedding_backend
@@ -20,14 +21,43 @@ from src.storage.index_store import (
 )
 
 
+def _validate_pipeline_inputs(
+    repo_root: Path | str,
+    persist_dir: str | Path,
+) -> tuple[Path, str]:
+    """Validate `repo_root` and `persist_dir` before running indexing."""
+    if repo_root is None or not isinstance(repo_root, (str, os.PathLike)):
+        raise TypeError(
+            f"repo_root must be a str or os.PathLike pointing to a directory, got {type(repo_root).__name__}"
+        )
+    if isinstance(repo_root, str) and not repo_root.strip():
+        raise ValueError("repo_root must not be an empty string.")
+
+    repo_path = Path(repo_root)
+    if not repo_path.exists():
+        raise FileNotFoundError(f"Repository path does not exist: {repo_path}")
+    if not repo_path.is_dir():
+        raise NotADirectoryError(f"Repository path is not a directory: {repo_path}")
+
+    if persist_dir is None or not isinstance(persist_dir, (str, os.PathLike)):
+        raise ValueError("persist_dir must be a non-empty directory path.")
+    persist_str = str(persist_dir).strip()
+    if not persist_str:
+        raise ValueError("persist_dir must not be empty or whitespace-only.")
+
+    return repo_path, persist_str
+
+
 def build_index(
-    repo_root: Path,
+    repo_root: Path | str,
     repo_name: str,
     persist_dir: str,
     clean_reset: bool = True,
 ) -> tuple[VectorStore, list[CodeChunk]]:
     """Run a full repository indexing pass and persist chunks, graph, and manifest."""
-    source_files = iter_source_files(repo_root, repo_name, with_hashes=True)
+    repo_path, persist_str = _validate_pipeline_inputs(repo_root, persist_dir)
+
+    source_files = iter_source_files(repo_path, repo_name, with_hashes=True)
     print(f"Found {len(source_files)} source files to index.")
 
     all_chunks: list[CodeChunk] = []
@@ -48,21 +78,21 @@ def build_index(
     graph = build_dependency_graph(all_chunks)
 
     embedder = get_embedding_backend()
-    store = VectorStore(persist_dir=persist_dir, embedding_backend=embedder)
+    store = VectorStore(persist_dir=persist_str, embedding_backend=embedder)
     if clean_reset:
         store.reset_collection()
     store.upsert_chunks(all_chunks)
-    print(f"Indexed {store.count()} chunks into vector store at '{persist_dir}'.")
+    print(f"Indexed {store.count()} chunks into vector store at '{persist_str}'.")
 
-    persist_path = Path(persist_dir)
+    persist_path = Path(persist_str)
     save_chunks(persist_path, all_chunks)
     save_dependency_graph(persist_path, graph)
     save_manifest(
         persist_path,
         {
             "repo_name": repo_name,
-            "repo_root": str(repo_root.resolve()),
-            "git_commit": get_current_commit_sha(repo_root),
+            "repo_root": str(repo_path.resolve()),
+            "git_commit": get_current_commit_sha(repo_path),
             "indexed_at": utc_now_iso(),
             "file_count": len(source_files),
             "chunk_count": len(all_chunks),

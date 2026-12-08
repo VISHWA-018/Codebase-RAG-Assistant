@@ -22,12 +22,13 @@ import time
 import uuid
 from typing import Any
 
+from src.config import is_llm_configured, resolve_llm_provider
 from src.indexing.vector_store import VectorStore
 from src.parsing.chunker import CodeChunk
 from src.retrieval.retriever import HybridRetriever
 from src.retrieval.symbol_index import SymbolIndex
 from src.storage.index_store import save_eval_run, utc_now_iso
-from src.synthesis.llm import synthesize_answer
+from src.synthesis.llm import _sanitize_error_text, synthesize_answer
 
 CITATION_PATTERN = re.compile(r"([\w./-]+\.(?:py|pyi|js|jsx|ts|tsx|go|java)):(\d+)(?:-(\d+))?")
 
@@ -195,7 +196,8 @@ def run_evaluation_experiment(
     strategies: list[str] | None = None,
     top_k: int = 6,
     evaluate_answers: bool = False,
-    model: str = "claude-sonnet-4-6",
+    model: str | None = None,
+    provider: str | None = None,
 ) -> dict[str, Any]:
     """
     Execute a reproducible RAG evaluation experiment across retrieval strategies
@@ -209,11 +211,15 @@ def run_evaluation_experiment(
     symbol_index = SymbolIndex(chunks)
     retriever = HybridRetriever(vector_store, symbol_index)
 
-    has_key = bool(os.getenv("ANTHROPIC_API_KEY"))
+    resolved_provider = resolve_llm_provider(provider)
+    has_key = is_llm_configured(resolved_provider)
     should_eval_llm = bool(evaluate_answers and has_key)
 
     strategy_results: list[dict[str, Any]] = []
     all_failures: list[dict[str, Any]] = []
+    total_llm_success = 0
+    total_llm_errors = 0
+    total_llm_skipped = 0
 
     for strat in strategy_list:
         precisions: list[float] = []
@@ -223,6 +229,9 @@ def run_evaluation_experiment(
         cit_scores: list[float] = []
         faith_scores: list[float] = []
         case_details: list[dict[str, Any]] = []
+        strat_llm_success = 0
+        strat_llm_errors = 0
+        strat_llm_skipped = 0
 
         # Map `"hybrid"` to conceptual hybrid search (forces semantic+BM25+rerank)
         retriever_strategy = "conceptual" if strat == "hybrid" else strat
@@ -282,17 +291,33 @@ def run_evaluation_experiment(
             # Citation accuracy: verify retrieved chunk metadata exists in index (and LLM citations if enabled)
             case_cit_acc: float | None = None
             case_faith: float | None = None
+            case_llm_error: str | None = None
             if should_eval_llm:
-                try:
-                    ans = synthesize_answer(question, top_hits, model=model)
-                    c_acc, _, _ = _verify_citations(ans, chunks)
-                    if c_acc is not None:
-                        case_cit_acc = c_acc
-                        cit_scores.append(c_acc)
-                    case_faith = _compute_answer_faithfulness(ans, top_hits)
-                    faith_scores.append(case_faith)
-                except Exception:
-                    pass
+                if not top_hits:
+                    strat_llm_skipped += 1
+                    total_llm_skipped += 1
+                else:
+                    try:
+                        ans = synthesize_answer(question, top_hits, model=model, provider=resolved_provider)
+                        c_acc, _, _ = _verify_citations(ans, chunks)
+                        if c_acc is not None:
+                            case_cit_acc = c_acc
+                            cit_scores.append(c_acc)
+                        case_faith = _compute_answer_faithfulness(ans, top_hits)
+                        faith_scores.append(case_faith)
+                        strat_llm_success += 1
+                        total_llm_success += 1
+                    except Exception as exc:
+                        case_cit_acc = None
+                        case_faith = None
+                        case_llm_error = _sanitize_error_text(
+                            str(exc),
+                            os.getenv("GEMINI_API_KEY", ""),
+                            os.getenv("ANTHROPIC_API_KEY", ""),
+                            os.getenv("OPENAI_API_KEY", ""),
+                        )
+                        strat_llm_errors += 1
+                        total_llm_errors += 1
             else:
                 # Ground-truth citation validity of retrieved chunks themselves
                 valid_chunks = sum(
@@ -317,6 +342,7 @@ def run_evaluation_experiment(
                 "latency_ms": round(elapsed_ms, 2),
                 "citation_accuracy": case_cit_acc,
                 "answer_faithfulness": case_faith,
+                "llm_error": case_llm_error,
                 "expected_symbols": sorted(exp_symbols),
                 "retrieved_symbols": retrieved_symbols,
                 "retrieved_files": retrieved_files,
@@ -339,9 +365,28 @@ def run_evaluation_experiment(
             "p95_latency_ms": round(sorted_lat[p95_idx], 2),
             "citation_accuracy": round(sum(cit_scores) / len(cit_scores), 4) if cit_scores else None,
             "answer_faithfulness": round(sum(faith_scores) / len(faith_scores), 4) if faith_scores else None,
+            "llm_success_count": strat_llm_success,
+            "llm_error_count": strat_llm_errors,
+            "llm_skipped_count": strat_llm_skipped,
             "failure_count": sum(1 for d in case_details if d["failed"]),
             "cases": case_details,
         })
+
+    if not evaluate_answers or resolved_provider == "retrieval_only":
+        llm_status = "disabled"
+        llm_note = "Answer evaluation disabled (retrieval-only mode)."
+    elif not has_key:
+        llm_status = "no_api_key"
+        llm_note = f"No API key configured for provider '{resolved_provider}'; answer faithfulness not evaluated."
+    elif total_llm_errors > 0:
+        llm_status = "partial_error" if total_llm_success > 0 else "error"
+        llm_note = (
+            f"Partial LLM evaluation with {resolved_provider}: "
+            f"{total_llm_success} succeeded, {total_llm_errors} failed due to rate limits or API errors."
+        )
+    else:
+        llm_status = "completed"
+        llm_note = f"Answer faithfulness evaluated with {resolved_provider} ({total_llm_success} call(s) succeeded)."
 
     run_record = {
         "run_id": uuid.uuid4().hex[:10],
@@ -349,11 +394,12 @@ def run_evaluation_experiment(
         "top_k": top_k,
         "dataset_size": len(eval_dataset),
         "llm_evaluated": should_eval_llm,
-        "llm_note": (
-            "Answer faithfulness evaluated with Claude."
-            if should_eval_llm
-            else "Retrieval-only mode (set ANTHROPIC_API_KEY and enable LLM eval to measure answer faithfulness)."
-        ),
+        "llm_provider": resolved_provider,
+        "llm_status": llm_status,
+        "llm_success_count": total_llm_success,
+        "llm_error_count": total_llm_errors,
+        "llm_skipped_count": total_llm_skipped,
+        "llm_note": llm_note,
         "strategies": strategy_results,
         "failures": all_failures,
         "dataset": eval_dataset,

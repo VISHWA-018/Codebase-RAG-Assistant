@@ -37,7 +37,10 @@ from src.analysis.impact_analyzer import analyze_change_impact
 from src.analysis.test_recommender import recommend_tests
 from src.config import (
     CLONED_REPOS_DIR,
+    SUPPORTED_LLM_PROVIDERS,
+    get_default_model_for_provider,
     get_runtime_settings,
+    resolve_llm_provider,
     safe_resolve_subpath,
     validate_git_url,
     validate_persist_dir,
@@ -63,7 +66,15 @@ from src.storage.index_store import (
     save_dependency_graph,
     utc_now_iso,
 )
-from src.synthesis.llm import explain_code_target, synthesize_answer
+from src.synthesis.llm import (
+    EmptyResponseError,
+    InvalidAPIKeyError,
+    LLMProviderError,
+    MissingAPIKeyError,
+    RateLimitError,
+    explain_code_target,
+    synthesize_answer,
+)
 
 app = FastAPI(
     title="CodeMind AI API",
@@ -119,7 +130,8 @@ class AskRequest(BaseModel):
     persist_dir: str = "./chroma_db"
     top_k: int = Field(default=6, ge=1, le=25)
     no_llm: bool = False
-    model: str = "claude-sonnet-4-6"
+    model: Optional[str] = None
+    provider: Optional[str] = None
     strategy: str = "auto"
 
 
@@ -128,13 +140,16 @@ class AskResponse(BaseModel):
     retrieval_strategy: str
     note: str
     chunks: List[Dict[str, Any]]
+    provider: Optional[str] = None
+    model: Optional[str] = None
 
 
 class ExplainRequest(BaseModel):
     target: str = Field(..., min_length=1)
     persist_dir: str = "./chroma_db"
     use_llm: bool = True
-    model: str = "claude-sonnet-4-6"
+    model: Optional[str] = None
+    provider: Optional[str] = None
 
 
 class ImpactRequest(BaseModel):
@@ -155,7 +170,8 @@ class TestRecommendRequest(BaseModel):
     persist_dir: str = "./chroma_db"
     target: Optional[str] = None
     use_llm: bool = False
-    model: str = "claude-sonnet-4-6"
+    model: Optional[str] = None
+    provider: Optional[str] = None
 
 
 class EvalRunRequest(BaseModel):
@@ -164,20 +180,25 @@ class EvalRunRequest(BaseModel):
     top_k: int = Field(default=6, ge=1, le=20)
     evaluate_answers: bool = False
     custom_cases: Optional[List[Dict[str, Any]]] = None
-    model: str = "claude-sonnet-4-6"
+    model: Optional[str] = None
+    provider: Optional[str] = None
 
 
 class ArchitectureRequest(BaseModel):
     persist_dir: str = "./chroma_db"
     use_llm: bool = False
-    model: str = "claude-sonnet-4-6"
+    model: Optional[str] = None
+    provider: Optional[str] = None
 
 
 class SettingsUpdateRequest(BaseModel):
     embedding_backend: Optional[str] = None
     local_embedding_model: Optional[str] = None
     openai_embedding_model: Optional[str] = None
+    llm_provider: Optional[str] = None
+    gemini_model: Optional[str] = None
     default_llm_model: Optional[str] = None
+    gemini_api_key: Optional[str] = None
     anthropic_api_key: Optional[str] = None
     openai_api_key: Optional[str] = None
 
@@ -205,6 +226,18 @@ def _load_chunks_and_graph(persist_dir: Path):
         graph = build_dependency_graph(chunks)
         save_dependency_graph(persist_dir, graph)
     return chunks, graph
+
+
+def _map_llm_error_to_http(exc: LLMProviderError) -> HTTPException:
+    if isinstance(exc, MissingAPIKeyError):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, InvalidAPIKeyError):
+        return HTTPException(status_code=401, detail=str(exc))
+    if isinstance(exc, RateLimitError):
+        return HTTPException(status_code=429, detail=str(exc))
+    if isinstance(exc, EmptyResponseError):
+        return HTTPException(status_code=502, detail=str(exc))
+    return HTTPException(status_code=502, detail=str(exc))
 
 
 # ---------------------------------------------------------------------------
@@ -534,6 +567,11 @@ def api_explorer_file(
 def api_ask(req: AskRequest):
     pdir = _require_index(req.persist_dir)
     try:
+        resolved_provider = "retrieval_only" if req.no_llm else resolve_llm_provider(req.provider)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
         chunks = load_chunks(pdir)
         embedder = get_embedding_backend()
         store = VectorStore(persist_dir=str(pdir), embedding_backend=embedder)
@@ -541,12 +579,11 @@ def api_ask(req: AskRequest):
         retriever = HybridRetriever(store, symbol_index)
 
         result = retriever.retrieve(req.question, top_k=req.top_k, strategy=req.strategy)
-        has_anthropic_key = bool(os.getenv("ANTHROPIC_API_KEY"))
 
-        if req.no_llm or not has_anthropic_key:
+        if req.no_llm or resolved_provider == "retrieval_only":
             notice = ""
-            if not has_anthropic_key and not req.no_llm:
-                notice = "\n\n*(Note: `ANTHROPIC_API_KEY` is not set, so raw retrieved AST chunks are returned below.)*"
+            if not req.no_llm and resolved_provider == "retrieval_only":
+                notice = "\n\n*(Note: Retrieval-only mode active; raw retrieved AST chunks are returned below.)*"
 
             chunk_summaries = []
             for idx, c in enumerate(result.chunks, 1):
@@ -560,17 +597,29 @@ def api_ask(req: AskRequest):
                 f"Retrieved **{len(result.chunks)}** chunks using the **{result.query_type}** strategy ({result.note})."
                 f"{notice}\n\n" + "\n\n".join(chunk_summaries)
             )
+            used_model = "retrieval_only"
         else:
-            answer = synthesize_answer(req.question, result.chunks, model=req.model)
+            used_model = (req.model or "").strip() or get_default_model_for_provider(resolved_provider)
+            answer = synthesize_answer(
+                req.question,
+                result.chunks,
+                model=used_model,
+                provider=resolved_provider,
+                no_llm=False,
+            )
 
         return AskResponse(
             answer=answer,
             retrieval_strategy=result.query_type,
             note=result.note,
             chunks=result.chunks,
+            provider=resolved_provider,
+            model=used_model,
         )
     except HTTPException:
         raise
+    except LLMProviderError as exc:
+        raise _map_llm_error_to_http(exc) from exc
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error executing query: {str(e)}")
 
@@ -578,6 +627,11 @@ def api_ask(req: AskRequest):
 @app.post("/api/explain")
 def api_explain(req: ExplainRequest):
     pdir = _require_index(req.persist_dir)
+    try:
+        resolved_provider = "retrieval_only" if not req.use_llm else resolve_llm_provider(req.provider)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     chunks, _ = _load_chunks_and_graph(pdir)
     norm_t = req.target.strip().replace("\\", "/")
 
@@ -592,15 +646,11 @@ def api_explain(req: ExplainRequest):
         {"id": c.chunk_id, "code": c.code, "metadata": c.to_metadata()}
         for c in matched[:8]
     ]
-    has_key = bool(os.getenv("ANTHROPIC_API_KEY"))
 
-    if req.use_llm and has_key:
-        explanation = explain_code_target(req.target, formatted, model=req.model)
-        source = "claude"
-    else:
+    if not req.use_llm or resolved_provider == "retrieval_only":
         lines = [f"### Static Code Explanation: `{req.target}`"]
-        if not has_key and req.use_llm:
-            lines.append("*(Static AST breakdown shown because `ANTHROPIC_API_KEY` is not configured.)*")
+        if req.use_llm and resolved_provider == "retrieval_only":
+            lines.append("*(Static AST breakdown shown because retrieval-only mode is active.)*")
         for c in matched[:6]:
             lines.append(
                 f"- **`{c.symbol_path}`** (`{c.file_path}:{c.start_line}-{c.end_line}`, complexity={c.complexity})\n"
@@ -610,10 +660,25 @@ def api_explain(req: ExplainRequest):
             )
         explanation = "\n".join(lines)
         source = "static_ast"
+        used_model = "retrieval_only"
+    else:
+        used_model = (req.model or "").strip() or get_default_model_for_provider(resolved_provider)
+        try:
+            explanation = explain_code_target(
+                req.target,
+                formatted,
+                model=used_model,
+                provider=resolved_provider,
+            )
+        except LLMProviderError as exc:
+            raise _map_llm_error_to_http(exc) from exc
+        source = resolved_provider
 
     return {
         "target": req.target,
         "source": source,
+        "provider": resolved_provider,
+        "model": used_model,
         "explanation": explanation,
         "chunks": formatted,
     }
@@ -711,6 +776,7 @@ def api_test_recommend(req: TestRecommendRequest):
             target=req.target,
             use_llm=req.use_llm,
             model=req.model,
+            provider=req.provider,
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -742,6 +808,7 @@ def api_eval_run(req: EvalRunRequest):
             top_k=req.top_k,
             evaluate_answers=req.evaluate_answers,
             model=req.model,
+            provider=req.provider,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -771,6 +838,7 @@ def api_architecture(req: ArchitectureRequest):
         repo_name=repo_name,
         use_llm=req.use_llm,
         model=req.model,
+        provider=req.provider,
     )
 
 
@@ -795,8 +863,23 @@ def api_update_settings(req: SettingsUpdateRequest):
     if req.openai_embedding_model:
         os.environ["OPENAI_EMBEDDING_MODEL"] = req.openai_embedding_model.strip()
         clear_embedding_cache()
+    if req.llm_provider is not None:
+        cleaned_provider = req.llm_provider.strip().lower()
+        if not cleaned_provider:
+            os.environ.pop("LLM_PROVIDER", None)
+        else:
+            if cleaned_provider not in SUPPORTED_LLM_PROVIDERS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"llm_provider must be one of {', '.join(SUPPORTED_LLM_PROVIDERS)}",
+                )
+            os.environ["LLM_PROVIDER"] = cleaned_provider
+    if req.gemini_model:
+        os.environ["GEMINI_MODEL"] = req.gemini_model.strip()
     if req.default_llm_model:
         os.environ["DEFAULT_LLM_MODEL"] = req.default_llm_model.strip()
+    if req.gemini_api_key is not None and req.gemini_api_key.strip():
+        os.environ["GEMINI_API_KEY"] = req.gemini_api_key.strip()
     if req.anthropic_api_key is not None and req.anthropic_api_key.strip():
         os.environ["ANTHROPIC_API_KEY"] = req.anthropic_api_key.strip()
     if req.openai_api_key is not None and req.openai_api_key.strip():

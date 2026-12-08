@@ -1,5 +1,6 @@
 """
-Centralized configuration, environment loading, and path-security helpers for CodeMind AI.
+Centralized configuration, environment loading, LLM provider resolution,
+and path-security helpers for CodeMind AI.
 """
 
 from __future__ import annotations
@@ -16,6 +17,10 @@ load_dotenv()
 
 DEFAULT_PERSIST_DIR = "./chroma_db"
 CLONED_REPOS_DIR = Path("./_cloned_repos")
+
+DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+SUPPORTED_LLM_PROVIDERS = ("anthropic", "gemini", "retrieval_only")
 
 _SAFE_GIT_SCHEMES = {"https", "http", "ssh", "git"}
 _SSH_SCP_PATTERN = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[A-Za-z0-9._/-]+(?:\.git)?$")
@@ -38,6 +43,60 @@ _BLOCKED_SYSTEM_PREFIXES = (
 def reload_env() -> None:
     """Reload environment variables from .env if present."""
     load_dotenv(override=False)
+
+
+def resolve_llm_provider(provider: str | None = None) -> str:
+    """
+    Resolve the active LLM synthesis provider using the strict precedence order:
+      1. Explicit `provider` argument
+      2. `LLM_PROVIDER` environment variable
+      3. `anthropic` if `ANTHROPIC_API_KEY` is configured
+      4. `gemini` if `GEMINI_API_KEY` is configured
+      5. `retrieval_only` if no provider is configured
+    """
+    if provider is not None and provider.strip():
+        normalized = provider.strip().lower()
+        if normalized not in SUPPORTED_LLM_PROVIDERS:
+            raise ValueError(
+                f"Unsupported LLM provider '{provider}'. Supported providers: {', '.join(SUPPORTED_LLM_PROVIDERS)}"
+            )
+        return normalized
+
+    env_provider = os.getenv("LLM_PROVIDER", "").strip().lower()
+    if env_provider:
+        if env_provider not in SUPPORTED_LLM_PROVIDERS:
+            raise ValueError(
+                f"Unsupported LLM_PROVIDER '{env_provider}'. Supported providers: {', '.join(SUPPORTED_LLM_PROVIDERS)}"
+            )
+        return env_provider
+
+    if os.getenv("ANTHROPIC_API_KEY", "").strip():
+        return "anthropic"
+    if os.getenv("GEMINI_API_KEY", "").strip():
+        return "gemini"
+    return "retrieval_only"
+
+
+def get_default_model_for_provider(provider: str) -> str:
+    """Return the configured default model identifier for the given provider."""
+    normalized = provider.strip().lower()
+    if normalized == "gemini":
+        return os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
+    if normalized == "anthropic":
+        return os.getenv("DEFAULT_LLM_MODEL", "").strip() or DEFAULT_ANTHROPIC_MODEL
+    if normalized == "retrieval_only":
+        return "retrieval_only"
+    raise ValueError(f"Unsupported LLM provider '{provider}'.")
+
+
+def is_llm_configured(provider: str | None = None) -> bool:
+    """Return True if the resolved provider has credentials to perform LLM synthesis."""
+    resolved = resolve_llm_provider(provider)
+    if resolved == "anthropic":
+        return bool(os.getenv("ANTHROPIC_API_KEY", "").strip())
+    if resolved == "gemini":
+        return bool(os.getenv("GEMINI_API_KEY", "").strip())
+    return False
 
 
 def _check_no_null_bytes(value: str, label: str) -> None:
@@ -125,14 +184,24 @@ def mask_secret(value: str | None) -> str:
 def get_runtime_settings() -> dict:
     """Return non-sensitive runtime configuration summary."""
     anthropic_key = os.getenv("ANTHROPIC_API_KEY", "")
+    gemini_key = os.getenv("GEMINI_API_KEY", "")
     openai_key = os.getenv("OPENAI_API_KEY", "")
+    try:
+        active_provider = resolve_llm_provider()
+    except ValueError:
+        active_provider = "retrieval_only"
+
     return {
         "embedding_backend": os.getenv("EMBEDDING_BACKEND", "local").lower(),
         "local_embedding_model": os.getenv("LOCAL_EMBEDDING_MODEL", "all-MiniLM-L6-v2"),
         "openai_embedding_model": os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"),
+        "llm_provider": active_provider,
         "anthropic_configured": bool(anthropic_key),
         "anthropic_key_masked": mask_secret(anthropic_key),
+        "gemini_configured": bool(gemini_key),
+        "gemini_key_masked": mask_secret(gemini_key),
+        "gemini_model": os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL,
         "openai_configured": bool(openai_key),
         "openai_key_masked": mask_secret(openai_key),
-        "default_llm_model": os.getenv("DEFAULT_LLM_MODEL", "claude-sonnet-4-6"),
+        "default_llm_model": os.getenv("DEFAULT_LLM_MODEL", DEFAULT_ANTHROPIC_MODEL),
     }

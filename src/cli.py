@@ -5,15 +5,22 @@ Usage:
     python -m src.cli index --repo-url https://github.com/org/repo --persist-dir ./chroma_db
     python -m src.cli index --repo-path ./local/repo --persist-dir ./chroma_db
     python -m src.cli ask "Where is authentication handled?" --persist-dir ./chroma_db
+    python -m src.cli ask "Where is authentication handled?" --provider gemini --persist-dir ./chroma_db
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 
-from src.config import CLONED_REPOS_DIR, validate_persist_dir, validate_repo_path
+from src.config import (
+    CLONED_REPOS_DIR,
+    SUPPORTED_LLM_PROVIDERS,
+    get_default_model_for_provider,
+    resolve_llm_provider,
+    validate_persist_dir,
+    validate_repo_path,
+)
 from src.indexing.embeddings import get_embedding_backend
 from src.indexing.pipeline import build_index
 from src.indexing.vector_store import VectorStore
@@ -21,7 +28,7 @@ from src.ingestion.repo_loader import clone_repo
 from src.retrieval.retriever import HybridRetriever
 from src.retrieval.symbol_index import SymbolIndex
 from src.storage.index_store import index_exists, load_chunks
-from src.synthesis.llm import synthesize_answer
+from src.synthesis.llm import LLMProviderError, synthesize_answer
 
 
 def cmd_index(args: argparse.Namespace) -> None:
@@ -67,7 +74,20 @@ def cmd_ask(args: argparse.Namespace) -> None:
             print()
         return
 
-    answer = synthesize_answer(args.question, result.chunks, model=args.model)
+    try:
+        resolved_provider = resolve_llm_provider(args.provider)
+        selected_model = args.model or get_default_model_for_provider(resolved_provider)
+        answer = synthesize_answer(
+            args.question,
+            result.chunks,
+            model=selected_model,
+            provider=resolved_provider,
+            no_llm=False,
+        )
+    except (LLMProviderError, ValueError) as exc:
+        print(f"LLM synthesis error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
     print(answer)
 
 
@@ -85,7 +105,17 @@ def main() -> None:
     ask_parser.add_argument("question")
     ask_parser.add_argument("--persist-dir", default="./chroma_db")
     ask_parser.add_argument("--top-k", type=int, default=6)
-    ask_parser.add_argument("--model", default="claude-sonnet-4-6")
+    ask_parser.add_argument(
+        "--provider",
+        choices=list(SUPPORTED_LLM_PROVIDERS),
+        default=None,
+        help="LLM provider override (defaults to LLM_PROVIDER env or configured keys)",
+    )
+    ask_parser.add_argument(
+        "--model",
+        default=None,
+        help="Model override (defaults to the active provider's configured model)",
+    )
     ask_parser.add_argument("--no-llm", action="store_true", help="Skip LLM synthesis, just print retrieved chunks")
     ask_parser.set_defaults(func=cmd_ask)
 

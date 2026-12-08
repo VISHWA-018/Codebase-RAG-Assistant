@@ -397,7 +397,7 @@ const ExplorerView = ({ persistDir, treeData, onSelectTarget, onNavigate }) => {
   if (!files.length) return <EmptyIndexState onGoIndex={() => onNavigate('history')} />;
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 h-[calc(100vh-145px)]">
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 h-[calc(100vh-175px)]">
       <div className="lg:col-span-4 bg-surface-900 border border-slate-800 rounded-xl flex flex-col overflow-hidden">
         <div className="p-3 border-b border-slate-800">
           <input
@@ -484,6 +484,7 @@ const AssistantView = ({ persistDir, hasIndex, onNavigate }) => {
   const [question, setQuestion] = useState('');
   const [topK, setTopK] = useState(6);
   const [strategy, setStrategy] = useState('auto');
+  const [provider, setProvider] = useState('');
   const [noLlm, setNoLlm] = useState(false);
   const [asking, setAsking] = useState(false);
   const [messages, setMessages] = useState([]);
@@ -506,7 +507,14 @@ const AssistantView = ({ persistDir, hasIndex, onNavigate }) => {
       const data = await apiFetch('/api/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: q, persist_dir: persistDir, top_k: topK, strategy, no_llm: noLlm }),
+        body: JSON.stringify({
+          question: q,
+          persist_dir: persistDir,
+          top_k: topK,
+          strategy,
+          provider: provider || null,
+          no_llm: noLlm || provider === 'retrieval_only',
+        }),
       });
       setMessages((prev) => [
         ...prev,
@@ -515,6 +523,8 @@ const AssistantView = ({ persistDir, hasIndex, onNavigate }) => {
           role: 'assistant',
           text: data.answer,
           strategy: data.retrieval_strategy,
+          provider: data.provider,
+          model: data.model,
           note: data.note,
           chunks: data.chunks || [],
         },
@@ -527,13 +537,24 @@ const AssistantView = ({ persistDir, hasIndex, onNavigate }) => {
   };
 
   return (
-    <div className="flex flex-col bg-surface-900 border border-slate-800 rounded-xl h-[calc(100vh-145px)] overflow-hidden">
+    <div className="flex flex-col bg-surface-900 border border-slate-800 rounded-xl h-[calc(100vh-175px)] overflow-hidden">
       <div className="px-5 py-3 border-b border-slate-800 bg-surface-850/60 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="text-sm font-semibold text-slate-100">AI Code Assistant</h3>
-          <p className="text-xs text-slate-400">Query-routed hybrid retrieval + Claude synthesis with file:line citations</p>
+          <p className="text-xs text-slate-400">Query-routed hybrid retrieval + multi-provider synthesis with file:line citations</p>
         </div>
         <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
+          <select
+            value={provider}
+            onChange={(e) => setProvider(e.target.value)}
+            aria-label="LLM Provider"
+            className="bg-surface-950 border border-slate-700 rounded px-2.5 py-1 text-slate-200"
+          >
+            <option value="">Provider: Auto (Environment)</option>
+            <option value="gemini">Provider: Gemini</option>
+            <option value="anthropic">Provider: Anthropic</option>
+            <option value="retrieval_only">Provider: Retrieval Only</option>
+          </select>
           <select
             value={strategy}
             onChange={(e) => setStrategy(e.target.value)}
@@ -588,11 +609,14 @@ const AssistantView = ({ persistDir, hasIndex, onNavigate }) => {
               {m.role === 'user' ? (
                 <div className="bg-indigo-600 text-white text-xs font-mono px-4 py-2.5 rounded-xl max-w-xl">{m.text}</div>
               ) : (
-                <div className="w-full bg-surface-950 border border-slate-800 rounded-xl p-5 space-y-4">
+                <div className={`w-full rounded-xl p-5 space-y-4 border ${m.isError ? 'bg-rose-950/30 border-rose-700/60' : 'bg-surface-950 border-slate-800'}`}>
                   <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-800">
                     <div className="flex items-center gap-2">
-                      <span className="text-xs font-semibold text-slate-200">CodeMind Synthesis</span>
+                      <span className={`text-xs font-semibold ${m.isError ? 'text-rose-200' : 'text-slate-200'}`}>
+                        {m.isError ? 'Provider / Query Error' : 'CodeMind Synthesis'}
+                      </span>
                       {m.strategy && <Badge color="indigo">{m.strategy.toUpperCase()}</Badge>}
+                      {m.provider && <Badge color={m.provider === 'gemini' ? 'cyan' : m.provider === 'anthropic' ? 'violet' : 'slate'}>{m.provider}</Badge>}
                     </div>
                     {m.chunks && <span className="text-[11px] font-mono text-slate-400">{m.chunks.length} chunks</span>}
                   </div>
@@ -697,7 +721,7 @@ const ExplainView = ({ persistDir, treeData, selectedTarget, onSelectTarget, onN
           </select>
           <label className="flex items-center gap-1.5 text-xs font-mono text-slate-300">
             <input type="checkbox" checked={useLlm} onChange={(e) => setUseLlm(e.target.checked)} />
-            Use Claude if configured
+            Use configured LLM
           </label>
           <button
             onClick={runExplain}
@@ -715,7 +739,7 @@ const ExplainView = ({ persistDir, treeData, selectedTarget, onSelectTarget, onN
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <Card
             title={`Explanation: ${result.target}`}
-            actions={<Badge color={result.source === 'claude' ? 'indigo' : 'cyan'}>{result.source}</Badge>}
+            actions={<Badge color={result.source === 'static_ast' ? 'cyan' : 'indigo'}>{result.source}</Badge>}
             className="lg:col-span-6"
           >
             <div className="prose-dark text-sm" dangerouslySetInnerHTML={{ __html: renderSafeMarkdown(result.explanation) }} />
@@ -1449,7 +1473,9 @@ const TestsView = ({ persistDir, treeData, selectedTarget, onNavigate }) => {
 // ---------------------------------------------------------------------------
 const EvalView = ({ persistDir, hasIndex, onNavigate }) => {
   const [topK, setTopK] = useState(6);
+  const [provider, setProvider] = useState('');
   const [evalAnswers, setEvalAnswers] = useState(false);
+  const [settingsInfo, setSettingsInfo] = useState(null);
   const [dataset, setDataset] = useState([]);
   const [currentRun, setCurrentRun] = useState(null);
   const [history, setHistory] = useState([]);
@@ -1458,12 +1484,14 @@ const EvalView = ({ persistDir, hasIndex, onNavigate }) => {
 
   const loadHistoryAndDataset = async () => {
     try {
-      const [ds, hist] = await Promise.all([
+      const [ds, hist, cfg] = await Promise.all([
         apiFetch(`/api/eval/dataset?persist_dir=${encodeURIComponent(persistDir)}&max_cases=12`),
         apiFetch(`/api/eval/history?persist_dir=${encodeURIComponent(persistDir)}`),
+        apiFetch('/api/settings').catch(() => null),
       ]);
       setDataset(ds.dataset || []);
       setHistory(hist.runs || []);
+      if (cfg) setSettingsInfo(cfg);
       if (hist.runs?.length && !currentRun) setCurrentRun(hist.runs[0]);
     } catch (e) {
       setErr(e.message);
@@ -1487,7 +1515,8 @@ const EvalView = ({ persistDir, hasIndex, onNavigate }) => {
           persist_dir: persistDir,
           strategies: ['auto', 'hybrid', 'semantic', 'bm25', 'no_rerank'],
           top_k: topK,
-          evaluate_answers: evalAnswers,
+          evaluate_answers: provider === 'retrieval_only' ? false : evalAnswers,
+          provider: provider || null,
         }),
       });
       setCurrentRun(data);
@@ -1499,21 +1528,55 @@ const EvalView = ({ persistDir, hasIndex, onNavigate }) => {
     }
   };
 
+  const configuredProviderLabel = settingsInfo
+    ? `${settingsInfo.llm_provider || 'retrieval_only'}${settingsInfo.llm_provider === 'gemini' ? ` (${settingsInfo.gemini_model})` : settingsInfo.llm_provider === 'anthropic' ? ` (${settingsInfo.default_llm_model})` : ''}`
+    : 'loading...';
+
+  const sampleLlmErrors = currentRun
+    ? Array.from(
+        new Set(
+          (currentRun.strategies || [])
+            .flatMap((s) => (s.cases || []).map((c) => c.llm_error).filter(Boolean))
+        )
+      ).slice(0, 3)
+    : [];
+
   return (
     <div className="space-y-5">
       <Card
         title="RAG Evaluation Dashboard"
-        subtitle="Measure real Precision@K, Recall@K, MRR, latency, citation accuracy, and strategy comparisons"
+        subtitle="Measure real Precision@K, Recall@K, MRR, latency, citation accuracy, and answer faithfulness"
+        actions={
+          <Badge color={settingsInfo?.llm_provider && settingsInfo.llm_provider !== 'retrieval_only' ? 'cyan' : 'slate'}>
+            Configured: {configuredProviderLabel}
+          </Badge>
+        }
       >
         <div className="flex flex-wrap gap-3 items-center">
+          <select
+            value={provider}
+            onChange={(e) => setProvider(e.target.value)}
+            aria-label="Evaluation LLM Provider"
+            className="bg-surface-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono text-slate-200"
+          >
+            <option value="">Provider: Auto (Environment)</option>
+            <option value="gemini">Provider: Gemini</option>
+            <option value="anthropic">Provider: Anthropic</option>
+            <option value="retrieval_only">Provider: Retrieval Only</option>
+          </select>
           <select value={topK} onChange={(e) => setTopK(Number(e.target.value))} className="bg-surface-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono text-slate-200">
             <option value={4}>top_k: 4</option>
             <option value={6}>top_k: 6</option>
             <option value={10}>top_k: 10</option>
           </select>
           <label className="flex items-center gap-1.5 text-xs font-mono text-slate-300">
-            <input type="checkbox" checked={evalAnswers} onChange={(e) => setEvalAnswers(e.target.checked)} />
-            Evaluate Answer Faithfulness (requires ANTHROPIC_API_KEY)
+            <input
+              type="checkbox"
+              checked={provider === 'retrieval_only' ? false : evalAnswers}
+              disabled={provider === 'retrieval_only'}
+              onChange={(e) => setEvalAnswers(e.target.checked)}
+            />
+            Evaluate Answer Faithfulness
           </label>
           <button
             onClick={runEvaluation}
@@ -1529,21 +1592,50 @@ const EvalView = ({ persistDir, hasIndex, onNavigate }) => {
 
       {currentRun && (
         <div className="space-y-5">
-          <div className="text-xs font-mono text-slate-400">
-            Run <span className="text-indigo-300">{currentRun.run_id}</span> &bull; {new Date(currentRun.timestamp).toLocaleString()} &bull; {currentRun.llm_note}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-slate-400">
+            <div>
+              Run <span className="text-indigo-300">{currentRun.run_id}</span> &bull; {new Date(currentRun.timestamp).toLocaleString()} &bull; {currentRun.llm_note}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {currentRun.llm_provider && (
+                <Badge color={currentRun.llm_provider === 'gemini' ? 'cyan' : currentRun.llm_provider === 'anthropic' ? 'violet' : 'slate'}>
+                  provider: {currentRun.llm_provider}
+                </Badge>
+              )}
+              {currentRun.llm_status && (
+                <Badge color={currentRun.llm_status === 'completed' ? 'emerald' : currentRun.llm_status === 'partial_error' || currentRun.llm_status === 'error' ? 'amber' : 'slate'}>
+                  llm: {currentRun.llm_status}
+                </Badge>
+              )}
+              {typeof currentRun.llm_error_count === 'number' && currentRun.llm_error_count > 0 && (
+                <Badge color="rose">LLM errors: {currentRun.llm_error_count}</Badge>
+              )}
+            </div>
           </div>
 
-          <Card title="Strategy Comparison Chart (Precision@K, Recall@K, MRR)">
+          {currentRun.llm_error_count > 0 && (
+            <div className="bg-amber-950/40 border border-amber-700/60 text-amber-200 px-4 py-3 rounded-lg text-xs font-mono space-y-1">
+              <div className="font-semibold">
+                Warning: {currentRun.llm_error_count} LLM evaluation call(s) failed ({currentRun.llm_success_count || 0} succeeded). Failed calls keep null scores rather than fabricating metrics.
+              </div>
+              {sampleLlmErrors.map((msg, i) => (
+                <div key={i} className="text-amber-300/90 truncate">&bull; {msg}</div>
+              ))}
+            </div>
+          )}
+
+          <Card title="Strategy Comparison Chart (Precision@K, Recall@K, MRR, Faithfulness)">
             <div className="space-y-4">
               {currentRun.strategies.map((s) => (
                 <div key={s.strategy} className="space-y-1.5">
-                  <div className="flex justify-between text-xs font-mono">
+                  <div className="flex flex-wrap justify-between gap-2 text-xs font-mono">
                     <span className="text-slate-100 font-semibold uppercase">{s.strategy}</span>
                     <span className="text-slate-400">
-                      P@{s.top_k}: {(s.precision_at_k * 100).toFixed(1)}% &bull; R@{s.top_k}: {(s.recall_at_k * 100).toFixed(1)}% &bull; MRR: {s.mrr.toFixed(3)} &bull; {s.avg_latency_ms}ms
+                      P@{s.top_k}: {(s.precision_at_k * 100).toFixed(1)}% &bull; R@{s.top_k}: {(s.recall_at_k * 100).toFixed(1)}% &bull; MRR: {s.mrr.toFixed(3)}
+                      {s.answer_faithfulness != null ? ` \u2022 Faith: ${(s.answer_faithfulness * 100).toFixed(1)}%` : s.llm_error_count > 0 ? ' \u2022 Faith: Failed' : ''} &bull; {s.avg_latency_ms}ms
                     </span>
                   </div>
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className={`grid gap-2 ${s.answer_faithfulness != null ? 'grid-cols-4' : 'grid-cols-3'}`}>
                     <div className="h-2.5 bg-slate-800 rounded overflow-hidden" title="Precision@K">
                       <div className="h-full bg-indigo-500" style={{ width: `${Math.round(s.precision_at_k * 100)}%` }} />
                     </div>
@@ -1553,13 +1645,19 @@ const EvalView = ({ persistDir, hasIndex, onNavigate }) => {
                     <div className="h-2.5 bg-slate-800 rounded overflow-hidden" title="MRR">
                       <div className="h-full bg-cyan-500" style={{ width: `${Math.round(s.mrr * 100)}%` }} />
                     </div>
+                    {s.answer_faithfulness != null && (
+                      <div className="h-2.5 bg-slate-800 rounded overflow-hidden" title="Answer Faithfulness">
+                        <div className="h-full bg-violet-500" style={{ width: `${Math.round(s.answer_faithfulness * 100)}%` }} />
+                      </div>
+                    )}
                   </div>
                 </div>
               ))}
-              <div className="flex gap-4 text-[11px] font-mono text-slate-400 pt-2">
+              <div className="flex flex-wrap gap-4 text-[11px] font-mono text-slate-400 pt-2">
                 <span><span className="inline-block w-2.5 h-2.5 bg-indigo-500 mr-1 rounded-sm" />Precision@K</span>
                 <span><span className="inline-block w-2.5 h-2.5 bg-emerald-500 mr-1 rounded-sm" />Recall@K</span>
                 <span><span className="inline-block w-2.5 h-2.5 bg-cyan-500 mr-1 rounded-sm" />MRR</span>
+                <span><span className="inline-block w-2.5 h-2.5 bg-violet-500 mr-1 rounded-sm" />Faithfulness</span>
               </div>
             </div>
           </Card>
@@ -1576,6 +1674,7 @@ const EvalView = ({ persistDir, hasIndex, onNavigate }) => {
                     <th className="py-2 pr-4">Avg Latency</th>
                     <th className="py-2 pr-4">Citation Acc</th>
                     <th className="py-2 pr-4">Faithfulness</th>
+                    <th className="py-2 pr-4">LLM Errors</th>
                     <th className="py-2">Failures</th>
                   </tr>
                 </thead>
@@ -1587,8 +1686,13 @@ const EvalView = ({ persistDir, hasIndex, onNavigate }) => {
                       <td className="py-2 pr-4">{(s.recall_at_k * 100).toFixed(1)}%</td>
                       <td className="py-2 pr-4">{s.mrr.toFixed(3)}</td>
                       <td className="py-2 pr-4">{s.avg_latency_ms} ms</td>
-                      <td className="py-2 pr-4">{s.citation_accuracy != null ? `${(s.citation_accuracy * 100).toFixed(1)}%` : 'N/A'}</td>
-                      <td className="py-2 pr-4">{s.answer_faithfulness != null ? `${(s.answer_faithfulness * 100).toFixed(1)}%` : 'N/A'}</td>
+                      <td className="py-2 pr-4">
+                        {s.citation_accuracy != null ? `${(s.citation_accuracy * 100).toFixed(1)}%` : s.llm_error_count > 0 ? <span className="text-rose-300">Failed</span> : 'N/A'}
+                      </td>
+                      <td className="py-2 pr-4">
+                        {s.answer_faithfulness != null ? `${(s.answer_faithfulness * 100).toFixed(1)}%` : s.llm_error_count > 0 ? <span className="text-rose-300">Failed</span> : 'N/A'}
+                      </td>
+                      <td className="py-2 pr-4">{s.llm_error_count ? <span className="text-amber-300">{s.llm_error_count}</span> : 0}</td>
                       <td className="py-2 text-rose-300">{s.failure_count}</td>
                     </tr>
                   ))}
@@ -1674,7 +1778,7 @@ const ArchitectureView = ({ persistDir, hasIndex, onNavigate }) => {
         <div className="flex flex-wrap gap-3 items-center">
           <label className="flex items-center gap-1.5 text-xs font-mono text-slate-300">
             <input type="checkbox" checked={useLlm} onChange={(e) => setUseLlm(e.target.checked)} />
-            Include AI Narrative (requires ANTHROPIC_API_KEY)
+            Include AI Narrative (requires configured LLM API key)
           </label>
           <button onClick={generate} disabled={loading} className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold rounded-lg">
             {loading ? 'Generating Diagrams...' : 'Generate Architecture'}
@@ -1942,7 +2046,10 @@ const SettingsView = ({ persistDir, onPersistDirChange }) => {
   const [settings, setSettings] = useState(null);
   const [backend, setBackend] = useState('local');
   const [localModel, setLocalModel] = useState('all-MiniLM-L6-v2');
+  const [llmProvider, setLlmProvider] = useState('');
+  const [geminiModel, setGeminiModel] = useState('gemini-2.5-flash');
   const [llmModel, setLlmModel] = useState('claude-sonnet-4-6');
+  const [geminiKey, setGeminiKey] = useState('');
   const [anthropicKey, setAnthropicKey] = useState('');
   const [savedMsg, setSavedMsg] = useState('');
   const [err, setErr] = useState(null);
@@ -1953,6 +2060,8 @@ const SettingsView = ({ persistDir, onPersistDirChange }) => {
         setSettings(s);
         setBackend(s.embedding_backend);
         setLocalModel(s.local_embedding_model);
+        setLlmProvider(s.llm_provider || '');
+        setGeminiModel(s.gemini_model || 'gemini-2.5-flash');
         setLlmModel(s.default_llm_model);
       })
       .catch((e) => setErr(e.message));
@@ -1969,11 +2078,15 @@ const SettingsView = ({ persistDir, onPersistDirChange }) => {
         body: JSON.stringify({
           embedding_backend: backend,
           local_embedding_model: localModel,
+          llm_provider: llmProvider,
+          gemini_model: geminiModel,
           default_llm_model: llmModel,
+          gemini_api_key: geminiKey || null,
           anthropic_api_key: anthropicKey || null,
         }),
       });
       setSettings(updated);
+      setGeminiKey('');
       setAnthropicKey('');
       setSavedMsg('Runtime settings updated for active server session.');
     } catch (e) {
@@ -2002,9 +2115,38 @@ const SettingsView = ({ persistDir, onPersistDirChange }) => {
               <input type="text" value={localModel} onChange={(e) => setLocalModel(e.target.value)} className="w-full bg-surface-950 border border-slate-700 rounded-lg px-3 py-2 text-slate-100" />
             </div>
           </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-slate-400 mb-1">
+                Active LLM Provider ({settings?.llm_provider || 'retrieval_only'})
+              </label>
+              <select value={llmProvider} onChange={(e) => setLlmProvider(e.target.value)} className="w-full bg-surface-950 border border-slate-700 rounded-lg px-3 py-2 text-slate-100">
+                <option value="">Auto (Environment)</option>
+                <option value="gemini">Gemini</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="retrieval_only">Retrieval Only</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Gemini Model</label>
+              <input type="text" value={geminiModel} onChange={(e) => setGeminiModel(e.target.value)} className="w-full bg-surface-950 border border-slate-700 rounded-lg px-3 py-2 text-slate-100" />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Default Anthropic Model</label>
+              <input type="text" value={llmModel} onChange={(e) => setLlmModel(e.target.value)} className="w-full bg-surface-950 border border-slate-700 rounded-lg px-3 py-2 text-slate-100" />
+            </div>
+          </div>
           <div>
-            <label className="block text-slate-400 mb-1">Default Claude Model</label>
-            <input type="text" value={llmModel} onChange={(e) => setLlmModel(e.target.value)} className="w-full bg-surface-950 border border-slate-700 rounded-lg px-3 py-2 text-slate-100" />
+            <label className="block text-slate-400 mb-1">
+              Gemini API Key (Session Only — Current: {settings?.gemini_configured ? settings.gemini_key_masked : 'Not Set'})
+            </label>
+            <input
+              type="password"
+              value={geminiKey}
+              onChange={(e) => setGeminiKey(e.target.value)}
+              placeholder="Leave blank to keep existing .env / environment key"
+              className="w-full bg-surface-950 border border-slate-700 rounded-lg px-3 py-2 text-slate-100"
+            />
           </div>
           <div>
             <label className="block text-slate-400 mb-1">
@@ -2208,6 +2350,17 @@ const App = () => {
             <SettingsView persistDir={persistDir} onPersistDirChange={setPersistDir} />
           )}
         </main>
+
+        {/* Global Ownership Footer Badge */}
+        <footer className="sticky bottom-0 z-20 px-4 sm:px-5 py-2 border-t border-slate-800/60 bg-surface-950/90 backdrop-blur-sm flex items-center justify-end shrink-0">
+          <div
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-surface-900/95 border border-purple-500/35 hover:border-purple-400/75 hover:bg-surface-850 hover:shadow-[0_0_14px_rgba(168,85,247,0.18)] text-[11px] font-mono tracking-wide text-slate-300 hover:text-white transition-all duration-200 select-none"
+            title="CodeMind AI"
+          >
+            <span className="text-purple-400 font-semibold">&lt;/&gt;</span>
+            <span>Built by Vishwa P</span>
+          </div>
+        </footer>
       </div>
     </div>
   );

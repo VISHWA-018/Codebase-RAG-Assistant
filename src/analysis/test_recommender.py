@@ -16,8 +16,10 @@ from typing import Any
 
 from tree_sitter_languages import get_parser
 
+from src.config import is_llm_configured
 from src.parsing.chunker import CodeChunk
 from src.parsing.language_registry import get_config
+from src.synthesis.llm import generate_text
 
 
 def is_test_file(file_path: str) -> bool:
@@ -81,21 +83,135 @@ def _analyze_function_paths(chunk: CodeChunk) -> dict[str, Any]:
     }
 
 
+def _parse_param_spec(raw_param: str) -> tuple[str, str, str | None]:
+    """Parse a raw parameter string into (name, type_hint, default_value)."""
+    default_val: str | None = None
+    left = raw_param.strip()
+    if "=" in left:
+        left, rhs = left.split("=", 1)
+        default_val = rhs.strip()
+    if ":" in left:
+        name, type_hint = [part.strip() for part in left.split(":", 1)]
+    else:
+        name, type_hint = left.strip(), ""
+    name = name.lstrip("*")
+    return name, type_hint, default_val
+
+
+def _sample_value_for_param(name: str, type_hint: str, default_val: str | None) -> tuple[list[str], str, bool]:
+    """Return (setup_lines, arg_expr, uses_tmp_path) without placeholder ellipses."""
+    n_low = name.lower()
+    t_low = type_hint.lower()
+
+    if "path" in t_low or n_low in ("repo_root", "repo_path", "file_path", "root"):
+        setup = [
+            f'{name} = tmp_path / "{name}"',
+            f"{name}.mkdir(parents=True, exist_ok=True)",
+        ]
+        return setup, name, True
+
+    if "persist_dir" in n_low or n_low.endswith("_dir"):
+        setup = [f'{name} = str(tmp_path / "{name}")']
+        return setup, name, True
+
+    if default_val and default_val != "None":
+        return [], default_val, False
+
+    if "bool" in t_low or n_low.startswith(("is_", "has_", "use_", "include_", "clean_", "no_")):
+        return [], "True", False
+    if "int" in t_low or n_low in ("top_k", "max_depth", "min_lines", "depth", "limit", "count"):
+        return [], "1", False
+    if "float" in t_low or "threshold" in n_low:
+        return [], "0.8", False
+    if "list" in t_low or n_low.endswith("s") and n_low not in ("class", "status"):
+        if "str" in t_low:
+            return [], f'"sample_{name}"', False
+        if "list" in t_low:
+            return [], "[]", False
+    if "dict" in t_low:
+        return [], "{}", False
+    return [], f'"sample_{name}"', False
+
+
+def _edge_value_for_param(name: str, type_hint: str) -> tuple[list[str], str, bool]:
+    """Return an empty/boundary value expression for edge-case tests."""
+    n_low = name.lower()
+    t_low = type_hint.lower()
+
+    if "path" in t_low or n_low in ("repo_root", "repo_path", "file_path", "root"):
+        setup = [
+            f'empty_{name} = tmp_path / "empty_{name}"',
+            f"empty_{name}.mkdir(parents=True, exist_ok=True)",
+        ]
+        return setup, f"empty_{name}", True
+    if "persist_dir" in n_low or n_low.endswith("_dir"):
+        return [f'edge_{name} = str(tmp_path / "edge_{name}")'], f"edge_{name}", True
+    if "bool" in t_low or n_low.startswith(("is_", "has_", "use_", "include_", "clean_")):
+        return [], "False", False
+    if "int" in t_low:
+        return [], "0", False
+    if "float" in t_low:
+        return [], "0.0", False
+    if "list" in t_low:
+        return [], "[]", False
+    if "dict" in t_low:
+        return [], "{}", False
+    return [], '""', False
+
+
+def _extract_concrete_exception(raised_exceptions: list[str]) -> str | None:
+    """Return a concrete exception class name (never generic `Exception`)."""
+    for raw in raised_exceptions:
+        match = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception))\b", raw)
+        if match:
+            candidate = match.group(1)
+            if candidate not in ("Exception", "BaseException"):
+                return candidate
+    return None
+
+
 def _build_pytest_template(chunk: CodeChunk, paths: dict[str, Any]) -> str:
     """Generate a deterministic, unexecuted pytest test template for a function/method."""
     mod_import = chunk.file_path.replace("\\", "/").rsplit(".", 1)[0].replace("/", ".")
     fn_clean = re.sub(r"[^a-zA-Z0-9_]", "_", chunk.symbol_name).lower()
-    params = [p.split(":")[0].split("=")[0].strip() for p in chunk.parameters if p.split(":")[0].strip() not in ("self", "cls")]
-    call_args = ", ".join(f"{p}=..." for p in params)
+    raw_params = [
+        p.strip()
+        for p in chunk.parameters
+        if p.split(":")[0].split("=")[0].strip() not in ("self", "cls")
+    ]
+    parsed_params = [_parse_param_spec(p) for p in raw_params if p]
+
+    happy_setup: list[str] = []
+    happy_args: list[str] = []
+    edge_setup: list[str] = []
+    edge_args: list[str] = []
+    happy_uses_tmp = False
+    edge_uses_tmp = False
+
+    for name, type_hint, default_val in parsed_params:
+        h_lines, h_expr, h_tmp = _sample_value_for_param(name, type_hint, default_val)
+        happy_setup.extend(h_lines)
+        happy_args.append(f"{name}={h_expr}")
+        happy_uses_tmp = happy_uses_tmp or h_tmp
+
+        e_lines, e_expr, e_tmp = _edge_value_for_param(name, type_hint)
+        edge_setup.extend(e_lines)
+        edge_args.append(f"{name}={e_expr}")
+        edge_uses_tmp = edge_uses_tmp or e_tmp
+
+    happy_call_args = ", ".join(happy_args)
+    edge_call_args = ", ".join(edge_args)
 
     if chunk.parent_class:
-        target_call = f"instance.{chunk.symbol_name}({call_args})"
+        happy_call = f"instance.{chunk.symbol_name}({happy_call_args})"
+        edge_call = f"instance.{chunk.symbol_name}({edge_call_args})"
         import_sym = chunk.parent_class
-        setup_line = f"    instance = {chunk.parent_class}()  # TODO: provide constructor dependencies\n"
+        class_setup = f"    instance = {chunk.parent_class}()  # Provide constructor args if required"
     else:
-        target_call = f"{chunk.symbol_name}({call_args})"
+        happy_call = f"{chunk.symbol_name}({happy_call_args})"
+        edge_call = f"{chunk.symbol_name}({edge_call_args})"
         import_sym = chunk.symbol_name
-        setup_line = ""
+        class_setup = ""
 
     lines = [
         f'"""Generated pytest template for {chunk.symbol_path} ({chunk.file_path}:{chunk.start_line}-{chunk.end_line}).',
@@ -105,46 +221,80 @@ def _build_pytest_template(chunk: CodeChunk, paths: dict[str, Any]) -> str:
         f"from {mod_import} import {import_sym}",
         "",
         "",
-        f"def test_{fn_clean}_happy_path():",
+        f"def test_{fn_clean}_happy_path({'tmp_path' if happy_uses_tmp else ''}):",
+        "    # Arrange",
     ]
-    if setup_line:
-        lines.append(setup_line.rstrip())
+    if class_setup:
+        lines.append(class_setup)
+    for sline in happy_setup:
+        lines.append(f"    {sline}")
+    if not class_setup and not happy_setup:
+        lines.append("    # Ready to invoke with valid arguments")
     lines.extend([
-        f"    # Arrange valid inputs for parameters: {params or ['(none)']}",
-        f"    result = {target_call}",
-        "    assert result is not None  # Replace with expected value assertion",
+        "",
+        "    # Act",
+        f"    result = {happy_call}",
+        "",
+        "    # Assert",
+        "    assert result is not None  # Update with expected return value assertion",
         "",
     ])
 
-    if paths["checks_none"] or paths["checks_empty"] or params:
+    if paths["checks_none"] or paths["checks_empty"] or parsed_params:
         lines.extend([
             "",
-            f"def test_{fn_clean}_edge_cases():",
+            f"def test_{fn_clean}_edge_cases({'tmp_path' if edge_uses_tmp else ''}):",
+            "    # Arrange boundary / empty inputs",
         ])
-        if setup_line:
-            lines.append(setup_line.rstrip())
+        if class_setup:
+            lines.append(class_setup)
+        for sline in edge_setup:
+            lines.append(f"    {sline}")
         lines.extend([
-            "    # Test boundary / empty / None inputs",
-            f"    # result = {target_call}",
-            "    pass",
+            "",
+            "    # Act",
+            f"    result = {edge_call}",
+            "",
+            "    # Assert",
+            "    assert result is not None  # Adjust assertion if None is expected for empty inputs",
             "",
         ])
 
-    if paths["raised_exceptions"] or paths["has_try_except"]:
-        exc_name = "Exception"
-        if paths["raised_exceptions"]:
-            m = re.search(r"([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception))", paths["raised_exceptions"][0])
-            if m:
-                exc_name = m.group(1)
+    concrete_exc = _extract_concrete_exception(paths["raised_exceptions"])
+    if concrete_exc is not None:
         lines.extend([
             "",
-            f"def test_{fn_clean}_error_handling():",
+            f"def test_{fn_clean}_raises_{concrete_exc.lower()}({'tmp_path' if edge_uses_tmp else ''}):",
+            "    # Arrange invalid input expected to trigger exception",
         ])
-        if setup_line:
-            lines.append(setup_line.rstrip())
+        if class_setup:
+            lines.append(class_setup)
+        for sline in edge_setup:
+            lines.append(f"    {sline}")
         lines.extend([
-            f"    with pytest.raises({exc_name}):",
-            f"        {target_call}",
+            "",
+            "    # Act & Assert",
+            f"    with pytest.raises({concrete_exc}):",
+            f"        {edge_call}",
+            "",
+        ])
+    elif paths["has_try_except"]:
+        lines.extend([
+            "",
+            f"def test_{fn_clean}_handles_error_fallback({'tmp_path' if edge_uses_tmp else ''}):",
+            "    # Arrange input that exercises try/except fallback handling",
+        ])
+        if class_setup:
+            lines.append(class_setup)
+        for sline in edge_setup:
+            lines.append(f"    {sline}")
+        lines.extend([
+            "",
+            "    # Act",
+            f"    result = {edge_call}",
+            "",
+            "    # Assert fallback behavior without unhandled errors",
+            "    assert result is not None  # Adjust assertion if fallback returns None",
             "",
         ])
 
@@ -156,7 +306,8 @@ def recommend_tests(
     graph: dict[str, Any],
     target: str | None = None,
     use_llm: bool = False,
-    model: str = "claude-sonnet-4-6",
+    model: str | None = None,
+    provider: str | None = None,
 ) -> dict[str, Any]:
     """
     Recommend existing tests, uncover missing test scenarios, and generate pytest templates
@@ -324,25 +475,22 @@ def recommend_tests(
         })
 
     llm_suggestions = None
-    if use_llm and os.getenv("ANTHROPIC_API_KEY") and selected:
+    if use_llm and is_llm_configured(provider) and selected:
         try:
-            import anthropic
-
-            client = anthropic.Anthropic()
             snippets = "\n\n".join(
                 f"[{c.file_path}:{c.start_line}-{c.end_line}] {c.symbol_path}\n{c.code[:1200]}"
                 for c in selected[:3]
             )
-            resp = client.messages.create(
-                model=model,
-                max_tokens=900,
-                system=(
+            llm_suggestions = generate_text(
+                system_prompt=(
                     "You are a senior QA/Python engineer. Suggest concise, high-value pytest scenarios "
                     "for the provided code. Cite file:line. Never claim any test has been executed or passed."
                 ),
-                messages=[{"role": "user", "content": f"Suggest test scenarios & edge cases for:\n\n{snippets}"}],
+                user_message=f"Suggest test scenarios & edge cases for:\n\n{snippets}",
+                model=model,
+                provider=provider,
+                max_tokens=900,
             )
-            llm_suggestions = "".join(b.text for b in resp.content if hasattr(b, "text"))
         except Exception as exc:
             llm_suggestions = f"LLM enhancement unavailable: {exc}"
 

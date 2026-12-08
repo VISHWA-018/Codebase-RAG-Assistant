@@ -17,7 +17,9 @@ import re
 from collections import defaultdict
 from typing import Any
 
+from src.config import is_llm_configured
 from src.parsing.chunker import CodeChunk
+from src.synthesis.llm import generate_text
 
 
 def _module_name(file_path: str) -> str:
@@ -61,7 +63,8 @@ def generate_architecture(
     graph: dict[str, Any],
     repo_name: str = "Repository",
     use_llm: bool = False,
-    model: str = "claude-sonnet-4-6",
+    model: str | None = None,
+    provider: str | None = None,
 ) -> dict[str, Any]:
     """Generate module inventory, Mermaid diagrams, execution flow narrative, and exportable Markdown."""
     file_imports: dict[str, list[str]] = graph.get("file_imports", {})
@@ -210,22 +213,19 @@ def generate_architecture(
         )
     flow_explanation_parts.extend(execution_steps)
 
-    if use_llm and os.getenv("ANTHROPIC_API_KEY"):
+    if use_llm and is_llm_configured(provider):
         try:
-            import anthropic
-
-            client = anthropic.Anthropic()
             prompt_ctx = (
                 f"Modules: {[{'module': m['module'], 'depends_on': m['depends_on'], 'classes': m['classes']} for m in modules_summary]}\n"
                 f"Entry points: {[{'symbol': e.symbol_path, 'calls': e.calls} for e in entry_points]}"
             )
-            resp = client.messages.create(
+            llm_summary = generate_text(
+                system_prompt="Explain this software architecture concisely in plain engineering prose using only the supplied module & call data.",
+                user_message=prompt_ctx,
                 model=model,
+                provider=provider,
                 max_tokens=700,
-                system="Explain this software architecture concisely in plain engineering prose using only the supplied module & call data.",
-                messages=[{"role": "user", "content": prompt_ctx}],
             )
-            llm_summary = "".join(b.text for b in resp.content if hasattr(b, "text"))
             if llm_summary:
                 flow_explanation_parts.append("\n**AI Architecture Summary**:\n" + llm_summary)
         except Exception:

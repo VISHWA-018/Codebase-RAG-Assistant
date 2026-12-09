@@ -278,7 +278,7 @@ def build_dependency_graph(chunks: list[CodeChunk]) -> dict[str, Any]:
 
     for c in chunks:
         c.imports_used = sorted(set(c.imports_used))
-        if c.node_type == "module_preamble":
+        if c.node_type in ("module_preamble", "documentation"):
             c.calls = []
             continue
 
@@ -422,7 +422,7 @@ def build_dependency_graph(chunks: list[CodeChunk]) -> dict[str, Any]:
             })
 
     for c in chunks:
-        if c.node_type == "module_preamble":
+        if c.node_type in ("module_preamble", "documentation"):
             continue
         kind = "class" if "class" in c.node_type or "interface" in c.node_type or "type" in c.node_type else (
             "method" if c.parent_class else "function"

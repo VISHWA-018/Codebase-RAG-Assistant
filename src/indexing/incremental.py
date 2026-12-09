@@ -24,7 +24,8 @@ from src.ingestion.repo_loader import (
     iter_source_files,
 )
 from src.parsing.call_graph import build_dependency_graph
-from src.parsing.chunker import CodeChunk, chunk_file
+from src.parsing.chunker import CodeChunk, chunk_doc_file, chunk_file
+from src.parsing.language_registry import get_language_for_file
 from src.storage.index_store import (
     index_exists,
     load_chunks,
@@ -138,7 +139,10 @@ def incremental_index(
         sf = current_by_path[fp]
         try:
             text = sf.absolute_path.read_text(encoding="utf-8", errors="replace")
-            parsed = chunk_file(repo_name, sf.file_path, text)
+            if get_language_for_file(sf.file_path) is not None:
+                parsed = chunk_file(repo_name, sf.file_path, text)
+            else:
+                parsed = chunk_doc_file(repo_name, sf.file_path, text, language=sf.language)
             new_and_updated_chunks.extend(parsed)
         except Exception as exc:
             print(f"Error parsing {fp} during incremental index: {exc}")

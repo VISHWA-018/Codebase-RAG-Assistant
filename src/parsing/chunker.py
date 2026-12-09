@@ -447,3 +447,40 @@ def chunk_file(repo: str, file_path: str, source_code: str) -> list[CodeChunk]:
         )
 
     return chunks
+
+
+DOC_CHUNK_LINES = 120
+
+
+def chunk_doc_file(repo: str, file_path: str, source_code: str, language: str = "text") -> list[CodeChunk]:
+    """Chunk a documentation or configuration file (.md, .txt, .json, .yaml, .yml) by line windows."""
+    if not source_code or not source_code.strip():
+        return []
+    lines = source_code.splitlines()
+    chunks: list[CodeChunk] = []
+    for start_idx in range(0, len(lines), DOC_CHUNK_LINES):
+        end_idx = min(len(lines), start_idx + DOC_CHUNK_LINES)
+        block = "\n".join(lines[start_idx:end_idx])
+        if not block.strip():
+            continue
+        s_line = start_idx + 1
+        e_line = end_idx
+        sym_path = f"{file_path}#L{s_line}-{e_line}" if len(lines) > DOC_CHUNK_LINES else file_path
+        chunks.append(
+            CodeChunk(
+                chunk_id=_make_chunk_id(repo, file_path, f"__doc__:{sym_path}", s_line, e_line),
+                repo=repo,
+                file_path=file_path,
+                language=language,
+                node_type="documentation",
+                symbol_name=file_path.split("/")[-1],
+                symbol_path=sym_path,
+                parent_class=None,
+                start_line=s_line,
+                end_line=e_line,
+                code=block,
+                signature=f"{language} {file_path}",
+                complexity=1,
+            )
+        )
+    return chunks

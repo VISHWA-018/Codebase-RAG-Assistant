@@ -24,7 +24,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -52,6 +52,13 @@ from src.indexing.incremental import incremental_index
 from src.indexing.pipeline import build_index
 from src.indexing.vector_store import VectorStore
 from src.ingestion.repo_loader import clone_repo
+from src.ingestion.zip_loader import (
+    ExtractedZipRepo,
+    ZipUploadError,
+    cleanup_temp_dir,
+    extract_zip_safely,
+    save_upload_to_temp_zip,
+)
 from src.parsing.call_graph import build_dependency_graph
 from src.retrieval.retriever import HybridRetriever
 from src.retrieval.symbol_index import SymbolIndex
@@ -112,6 +119,8 @@ class IndexRequest(BaseModel):
 
 class IndexResponse(BaseModel):
     job_id: str
+    repo_name: Optional[str] = None
+    files_discovered: int = 0
 
 
 class JobStatusResponse(BaseModel):
@@ -121,6 +130,9 @@ class JobStatusResponse(BaseModel):
     chunk_count: int
     stage: str = "queued"
     mode: str = "incremental"
+    repo_name: Optional[str] = None
+    files_discovered: int = 0
+    files_indexed: int = 0
     diff_summary: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
 
@@ -272,7 +284,7 @@ def run_indexing_job(
                 if job_id in jobs:
                     jobs[job_id].update({
                         k: v for k, v in info.items()
-                        if k in ("stage", "mode", "file_count", "chunk_count")
+                        if k in ("stage", "mode", "repo_name", "file_count", "files_discovered", "files_indexed", "chunk_count")
                     })
 
         if incremental:
@@ -280,8 +292,15 @@ def run_indexing_job(
                 repo_root, repo_name, str(persist_dir), progress_cb=on_progress
             )
         else:
-            on_progress({"stage": "full_index", "mode": "full"})
-            _store, all_chunks = build_index(repo_root, repo_name, str(persist_dir), clean_reset=True)
+            on_progress({"stage": "discovering_files", "mode": "full", "repo_name": repo_name})
+            _store, all_chunks = build_index(
+                repo_root,
+                repo_name,
+                str(persist_dir),
+                clean_reset=True,
+                progress_cb=on_progress,
+                source_type="github" if repo_url else "local",
+            )
             manifest = load_manifest(persist_dir)
             diff_summary = {
                 "mode": "full",
@@ -293,6 +312,7 @@ def run_indexing_job(
                 "embeddings_generated": len(all_chunks),
                 "embeddings_skipped": 0,
                 "file_count": manifest.get("file_count", 0),
+                "files_indexed": manifest.get("files_indexed", manifest.get("file_count", 0)),
                 "chunk_count": len(all_chunks),
             }
 
@@ -302,7 +322,10 @@ def run_indexing_job(
                 "status": "completed",
                 "stage": "completed",
                 "mode": diff_summary.get("mode", "incremental"),
+                "repo_name": repo_name,
                 "file_count": diff_summary.get("file_count", 0),
+                "files_discovered": diff_summary.get("file_count", 0),
+                "files_indexed": diff_summary.get("files_indexed", diff_summary.get("file_count", 0)),
                 "chunk_count": len(all_chunks),
                 "diff_summary": diff_summary,
             })
@@ -352,6 +375,112 @@ def run_indexing_job(
             pass
 
 
+def run_zip_indexing_job(
+    job_id: str,
+    extracted: ExtractedZipRepo,
+    persist_dir_str: str,
+) -> None:
+    """Index an extracted ZIP repository via `build_index()` and clean up temp files safely."""
+    started_at = utc_now_iso()
+    persist_dir = Path(persist_dir_str)
+    target_label = f"zip://{extracted.repo_name}"
+
+    try:
+        persist_dir = validate_persist_dir(persist_dir_str)
+        persist_dir.mkdir(parents=True, exist_ok=True)
+
+        def on_progress(info: Dict[str, Any]) -> None:
+            with jobs_lock:
+                if job_id in jobs:
+                    jobs[job_id].update({
+                        k: v for k, v in info.items()
+                        if k in ("stage", "mode", "repo_name", "file_count", "files_discovered", "files_indexed", "chunk_count")
+                    })
+
+        _store, all_chunks = build_index(
+            extracted.repo_root,
+            extracted.repo_name,
+            str(persist_dir),
+            clean_reset=True,
+            progress_cb=on_progress,
+            source_type="zip",
+        )
+        manifest = load_manifest(persist_dir)
+        diff_summary = {
+            "mode": "zip",
+            "detection_source": "zip_upload",
+            "added": sorted(manifest.get("file_hashes", {}).keys()),
+            "modified": [],
+            "deleted": [],
+            "unchanged": [],
+            "embeddings_generated": len(all_chunks),
+            "embeddings_skipped": 0,
+            "file_count": manifest.get("file_count", 0),
+            "files_indexed": manifest.get("files_indexed", manifest.get("file_count", 0)),
+            "chunk_count": len(all_chunks),
+        }
+
+        finished_at = utc_now_iso()
+        with jobs_lock:
+            jobs[job_id].update({
+                "status": "completed",
+                "stage": "completed",
+                "mode": "zip",
+                "repo_name": extracted.repo_name,
+                "file_count": diff_summary["file_count"],
+                "files_discovered": diff_summary["file_count"],
+                "files_indexed": diff_summary["files_indexed"],
+                "chunk_count": len(all_chunks),
+                "diff_summary": diff_summary,
+            })
+
+        append_indexing_history(
+            persist_dir,
+            {
+                "job_id": job_id,
+                "status": "completed",
+                "target": target_label,
+                "repo_name": extracted.repo_name,
+                "mode": "zip",
+                "detection_source": "zip_upload",
+                "file_count": diff_summary["file_count"],
+                "chunk_count": len(all_chunks),
+                "added_count": len(diff_summary["added"]),
+                "modified_count": 0,
+                "deleted_count": 0,
+                "embeddings_generated": len(all_chunks),
+                "embeddings_skipped": 0,
+                "started_at": started_at,
+                "finished_at": finished_at,
+                "error": None,
+            },
+        )
+    except Exception as exc:
+        print(f"ZIP indexing job {job_id} failed: {exc}", file=sys.stderr)
+        with jobs_lock:
+            jobs[job_id]["status"] = "failed"
+            jobs[job_id]["stage"] = "failed"
+            jobs[job_id]["error"] = str(exc)
+        try:
+            append_indexing_history(
+                persist_dir,
+                {
+                    "job_id": job_id,
+                    "status": "failed",
+                    "target": target_label,
+                    "repo_name": extracted.repo_name,
+                    "mode": "zip",
+                    "started_at": started_at,
+                    "finished_at": utc_now_iso(),
+                    "error": str(exc),
+                },
+            )
+        except Exception:
+            pass
+    finally:
+        cleanup_temp_dir(extracted.temp_dir)
+
+
 @app.post("/api/index", response_model=IndexResponse)
 def api_index(req: IndexRequest, background_tasks: BackgroundTasks):
     if not req.repo_url and not req.repo_path:
@@ -372,7 +501,10 @@ def api_index(req: IndexRequest, background_tasks: BackgroundTasks):
             "status": "running",
             "stage": "starting",
             "mode": "incremental" if req.incremental else "full",
+            "repo_name": None,
             "file_count": 0,
+            "files_discovered": 0,
+            "files_indexed": 0,
             "chunk_count": 0,
             "diff_summary": None,
             "error": None,
@@ -382,6 +514,57 @@ def api_index(req: IndexRequest, background_tasks: BackgroundTasks):
         run_indexing_job, job_id, req.repo_url, req.repo_path, req.persist_dir, req.incremental
     )
     return IndexResponse(job_id=job_id)
+
+
+@app.post("/api/index/zip", response_model=IndexResponse)
+def api_index_zip(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    persist_dir: str = Form("./chroma_db"),
+    repo_name: Optional[str] = Form(None),
+):
+    """Upload a local `.zip` repository archive, extract safely, and index via `build_index()`."""
+    try:
+        validate_persist_dir(persist_dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    temp_dir: Optional[Path] = None
+    try:
+        temp_dir, zip_path = save_upload_to_temp_zip(file, file.filename)
+        extracted = extract_zip_safely(
+            zip_path,
+            temp_dir,
+            repo_name_hint=repo_name or file.filename,
+        )
+    except ZipUploadError as exc:
+        cleanup_temp_dir(temp_dir)
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except Exception as exc:
+        cleanup_temp_dir(temp_dir)
+        raise HTTPException(status_code=400, detail=f"Failed to process ZIP archive: {exc}") from exc
+
+    job_id = uuid.uuid4().hex[:12]
+    with jobs_lock:
+        jobs[job_id] = {
+            "status": "running",
+            "stage": "extracting_files",
+            "mode": "zip",
+            "repo_name": extracted.repo_name,
+            "file_count": extracted.files_discovered,
+            "files_discovered": extracted.files_discovered,
+            "files_indexed": 0,
+            "chunk_count": 0,
+            "diff_summary": None,
+            "error": None,
+        }
+
+    background_tasks.add_task(run_zip_indexing_job, job_id, extracted, persist_dir)
+    return IndexResponse(
+        job_id=job_id,
+        repo_name=extracted.repo_name,
+        files_discovered=extracted.files_discovered,
+    )
 
 
 @app.get("/api/index/{job_id}/status", response_model=JobStatusResponse)
@@ -397,6 +580,9 @@ def api_index_status(job_id: str):
         chunk_count=job["chunk_count"],
         stage=job.get("stage", "running"),
         mode=job.get("mode", "incremental"),
+        repo_name=job.get("repo_name"),
+        files_discovered=job.get("files_discovered", job.get("file_count", 0)),
+        files_indexed=job.get("files_indexed", 0),
         diff_summary=job.get("diff_summary"),
         error=job["error"],
     )

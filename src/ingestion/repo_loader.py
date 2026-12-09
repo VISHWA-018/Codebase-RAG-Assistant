@@ -1,7 +1,7 @@
 """
-Ingestion: clone (or reuse a local) repository, enumerate source files
-that have a registered language config, compute content hashes, and
-inspect git changes for incremental indexing.
+Ingestion: clone (or reuse a local) repository, enumerate source and
+documentation files, compute content hashes, and inspect git changes for
+incremental indexing.
 """
 
 from __future__ import annotations
@@ -31,7 +31,32 @@ DEFAULT_IGNORE_DIRS = {
     "chroma_db",
     "_cloned_repos",
     "test_chroma_db",
+    ".idea",
+    ".vscode",
+    "__MACOSX",
 }
+
+DOC_EXTENSION_TO_LANGUAGE: dict[str, str] = {
+    ".md": "markdown",
+    ".txt": "text",
+    ".json": "json",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+}
+
+IGNORED_GENERATED_FILES = {
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "chunks.json",
+    "dependency_graph.json",
+    "index_manifest.json",
+    "indexing_history.json",
+    "eval_runs.json",
+}
+
+MAX_DOC_FILE_BYTES = 256 * 1024  # skip large generated JSON/text bundles
 
 
 @dataclass
@@ -41,6 +66,31 @@ class SourceFile:
     absolute_path: Path
     language: str
     sha256: str = ""
+
+
+def is_binary_file(path: Path, sample_bytes: int = 4096) -> bool:
+    """Return True if a file appears to contain null bytes (binary content)."""
+    try:
+        with open(path, "rb") as f:
+            chunk = f.read(sample_bytes)
+        return b"\x00" in chunk
+    except Exception:
+        return True
+
+
+def get_supported_file_language(file_name: str, include_docs: bool = False) -> str | None:
+    """Return AST language name or documentation/config language name if supported."""
+    lang = get_language_for_file(file_name)
+    if lang is not None:
+        return lang
+    if include_docs:
+        lower = file_name.lower()
+        if lower in IGNORED_GENERATED_FILES:
+            return None
+        for ext, doc_lang in DOC_EXTENSION_TO_LANGUAGE.items():
+            if lower.endswith(ext):
+                return doc_lang
+    return None
 
 
 def compute_file_hash(path: Path) -> str:
@@ -79,17 +129,30 @@ def clone_repo(git_url: str, dest_dir: Path) -> Path:
     return repo_path
 
 
-def iter_source_files(repo_root: Path, repo_name: str, with_hashes: bool = False) -> list[SourceFile]:
-    """Walk a local repo path and return every file with a supported language."""
+def iter_source_files(
+    repo_root: Path,
+    repo_name: str,
+    with_hashes: bool = False,
+    include_docs: bool = True,
+) -> list[SourceFile]:
+    """Walk a local repo path and return every supported source/doc file."""
     results: list[SourceFile] = []
     for path in sorted(repo_root.rglob("*")):
-        if not path.is_file():
+        if not path.is_file() or path.is_symlink():
             continue
         rel = path.relative_to(repo_root)
         if any(part in DEFAULT_IGNORE_DIRS for part in rel.parts):
             continue
-        language = get_language_for_file(path.name)
+        language = get_supported_file_language(path.name, include_docs=include_docs)
         if language is None:
+            continue
+        if language in DOC_EXTENSION_TO_LANGUAGE.values():
+            try:
+                if path.stat().st_size > MAX_DOC_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+        if is_binary_file(path):
             continue
         rel_path = rel.as_posix()
         digest = compute_file_hash(path) if with_hashes else ""

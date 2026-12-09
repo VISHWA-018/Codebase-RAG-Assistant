@@ -1848,16 +1848,41 @@ const ArchitectureView = ({ persistDir, hasIndex, onNavigate }) => {
 // ---------------------------------------------------------------------------
 // 11. Indexing & History
 // ---------------------------------------------------------------------------
+const STAGE_LABELS = {
+  uploading_zip: 'Uploading ZIP',
+  validating_archive: 'Validating archive',
+  extracting_files: 'Extracting files',
+  discovering_files: 'Discovering source files',
+  parsing_source_code: 'Parsing source code',
+  generating_embeddings: 'Generating embeddings',
+  saving_index: 'Saving index',
+  completed: 'Completed',
+  failed: 'Failed',
+  starting: 'Starting',
+  full_index: 'Full index',
+};
+
+const formatFileSize = (bytes) => {
+  if (!bytes && bytes !== 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+};
+
 const IndexingHistoryView = ({ persistDir, onPersistDirChange, onIndexCompleted }) => {
   const [inputMode, setInputMode] = useState('path');
   const [repoPath, setRepoPath] = useState('./examples/sample_repo');
   const [repoUrl, setRepoUrl] = useState('');
+  const [zipFile, setZipFile] = useState(null);
+  const [zipRepoName, setZipRepoName] = useState('');
+  const [uploadProgress, setUploadProgress] = useState(null);
   const [incremental, setIncremental] = useState(true);
   const [indexing, setIndexing] = useState(false);
   const [jobId, setJobId] = useState(null);
   const [jobStatus, setJobStatus] = useState(null);
   const [history, setHistory] = useState([]);
   const [err, setErr] = useState(null);
+  const fileInputRef = useRef(null);
 
   const loadHistory = async () => {
     try {
@@ -1880,11 +1905,13 @@ const IndexingHistoryView = ({ persistDir, onPersistDirChange, onIndexCompleted 
         setJobStatus(data);
         if (data.status === 'completed') {
           setIndexing(false);
+          setUploadProgress(null);
           clearInterval(timer);
           loadHistory();
           onIndexCompleted();
         } else if (data.status === 'failed') {
           setIndexing(false);
+          setUploadProgress(null);
           setErr(data.error || 'Indexing failed');
           clearInterval(timer);
           loadHistory();
@@ -1896,11 +1923,112 @@ const IndexingHistoryView = ({ persistDir, onPersistDirChange, onIndexCompleted 
     return () => clearInterval(timer);
   }, [indexing, jobId]);
 
+  const handleZipSelect = (e) => {
+    const selected = e.target.files?.[0] || null;
+    setErr(null);
+    if (selected && !selected.name.toLowerCase().endsWith('.zip')) {
+      setZipFile(null);
+      setErr('Only .zip files are supported.');
+      return;
+    }
+    setZipFile(selected);
+    if (selected && !zipRepoName) {
+      setZipRepoName(selected.name.replace(/\.zip$/i, ''));
+    }
+  };
+
+  const uploadZipWithProgress = (file, targetPersistDir, customRepoName) =>
+    new Promise((resolve, reject) => {
+      const formData = new FormData();
+      formData.append('file', file);
+      formData.append('persist_dir', targetPersistDir);
+      if (customRepoName && customRepoName.trim()) {
+        formData.append('repo_name', customRepoName.trim());
+      }
+
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/index/zip', true);
+
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable) {
+          const pct = Math.round((evt.loaded / evt.total) * 100);
+          setUploadProgress(pct);
+          setJobStatus({
+            status: 'running',
+            stage: pct < 100 ? 'uploading_zip' : 'validating_archive',
+            repo_name: customRepoName || file.name.replace(/\.zip$/i, ''),
+            file_count: 0,
+            files_discovered: 0,
+            files_indexed: 0,
+            chunk_count: 0,
+          });
+        }
+      };
+
+      xhr.onload = () => {
+        let payload = {};
+        try {
+          payload = JSON.parse(xhr.responseText || '{}');
+        } catch (_err) {
+          payload = {};
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(payload);
+        } else {
+          reject(new Error(payload.detail || `ZIP upload failed (${xhr.status})`));
+        }
+      };
+
+      xhr.onerror = () => reject(new Error('Network error while uploading ZIP file.'));
+      xhr.send(formData);
+    });
+
   const startIndex = async (e) => {
     e.preventDefault();
-    setIndexing(true);
     setErr(null);
-    setJobStatus({ status: 'running', stage: 'starting', file_count: 0, chunk_count: 0 });
+
+    if (inputMode === 'zip') {
+      if (!zipFile) {
+        setErr('Please choose a .zip repository archive first.');
+        return;
+      }
+      setIndexing(true);
+      setUploadProgress(0);
+      setJobStatus({
+        status: 'running',
+        stage: 'uploading_zip',
+        repo_name: zipRepoName || zipFile.name.replace(/\.zip$/i, ''),
+        file_count: 0,
+        files_discovered: 0,
+        files_indexed: 0,
+        chunk_count: 0,
+      });
+      try {
+        const data = await uploadZipWithProgress(
+          zipFile,
+          persistDir.trim() || './chroma_db',
+          zipRepoName,
+        );
+        setJobStatus((prev) => ({
+          ...(prev || {}),
+          stage: 'extracting_files',
+          repo_name: data.repo_name || prev?.repo_name,
+          files_discovered: data.files_discovered || 0,
+          file_count: data.files_discovered || 0,
+        }));
+        setJobId(data.job_id);
+      } catch (uploadErr) {
+        setIndexing(false);
+        setUploadProgress(null);
+        setJobStatus({ status: 'failed', stage: 'failed', file_count: 0, files_discovered: 0, files_indexed: 0, chunk_count: 0, error: uploadErr.message });
+        setErr(uploadErr.message);
+      }
+      return;
+    }
+
+    setIndexing(true);
+    setUploadProgress(null);
+    setJobStatus({ status: 'running', stage: 'starting', file_count: 0, files_discovered: 0, files_indexed: 0, chunk_count: 0 });
     try {
       const data = await apiFetch('/api/index', {
         method: 'POST',
@@ -1921,50 +2049,116 @@ const IndexingHistoryView = ({ persistDir, onPersistDirChange, onIndexCompleted 
 
   return (
     <div className="space-y-5">
-      <Card title="Repository Indexing" subtitle="Supports incremental Git/SHA-256 indexing or clean full rebuilds">
+      <Card title="Repository Indexing" subtitle="Index via Local Path, GitHub URL, or browser ZIP upload (Render-compatible)">
         <form onSubmit={startIndex} className="space-y-4">
-          <div className="flex gap-2 text-xs font-mono">
+          <div className="flex flex-wrap gap-2 text-xs font-mono">
             <button type="button" onClick={() => setInputMode('path')} className={`px-3 py-1.5 rounded-lg border ${inputMode === 'path' ? 'bg-indigo-600/20 border-indigo-500 text-indigo-300' : 'bg-surface-950 border-slate-800 text-slate-400'}`}>
-              Local Repository Path
+              Local Path
             </button>
             <button type="button" onClick={() => setInputMode('url')} className={`px-3 py-1.5 rounded-lg border ${inputMode === 'url' ? 'bg-indigo-600/20 border-indigo-500 text-indigo-300' : 'bg-surface-950 border-slate-800 text-slate-400'}`}>
-              Git Repository URL
+              GitHub URL
+            </button>
+            <button type="button" onClick={() => setInputMode('zip')} className={`px-3 py-1.5 rounded-lg border ${inputMode === 'zip' ? 'bg-indigo-600/20 border-indigo-500 text-indigo-300' : 'bg-surface-950 border-slate-800 text-slate-400'}`}>
+              Upload ZIP
             </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs font-mono">
-            <div>
-              <label className="block text-slate-400 mb-1">{inputMode === 'path' ? 'Local Repo Path' : 'Git Clone URL'}</label>
-              <input
-                type="text"
-                value={inputMode === 'path' ? repoPath : repoUrl}
-                onChange={(e) => (inputMode === 'path' ? setRepoPath(e.target.value) : setRepoUrl(e.target.value))}
-                placeholder={inputMode === 'path' ? './examples/sample_repo' : 'https://github.com/psf/requests'}
-                className="w-full bg-surface-950 border border-slate-700 rounded-lg px-3 py-2 text-slate-100"
-              />
+          {inputMode === 'zip' ? (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs font-mono">
+              <div>
+                <label className="block text-slate-400 mb-1">Repository ZIP Archive (.zip)</label>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".zip,application/zip"
+                  onChange={handleZipSelect}
+                  className="w-full bg-surface-950 border border-slate-700 rounded-lg px-3 py-1.5 text-slate-200 file:mr-3 file:py-1 file:px-2.5 file:rounded file:border-0 file:text-xs file:font-mono file:bg-indigo-600/20 file:text-indigo-300 hover:file:bg-indigo-600/30"
+                />
+                {zipFile && (
+                  <div className="text-[11px] text-cyan-300 mt-1.5 truncate">
+                    {zipFile.name} ({formatFileSize(zipFile.size)})
+                  </div>
+                )}
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">Repository Name (optional)</label>
+                <input
+                  type="text"
+                  value={zipRepoName}
+                  onChange={(e) => setZipRepoName(e.target.value)}
+                  placeholder="Auto-detected from ZIP"
+                  className="w-full bg-surface-950 border border-slate-700 rounded-lg px-3 py-2 text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">Chroma Persistence Directory</label>
+                <input
+                  type="text"
+                  value={persistDir}
+                  onChange={(e) => onPersistDirChange(e.target.value)}
+                  className="w-full bg-surface-950 border border-slate-700 rounded-lg px-3 py-2 text-slate-100"
+                />
+              </div>
             </div>
-            <div>
-              <label className="block text-slate-400 mb-1">Chroma Persistence Directory</label>
-              <input
-                type="text"
-                value={persistDir}
-                onChange={(e) => onPersistDirChange(e.target.value)}
-                className="w-full bg-surface-950 border border-slate-700 rounded-lg px-3 py-2 text-slate-100"
-              />
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs font-mono">
+              <div>
+                <label className="block text-slate-400 mb-1">{inputMode === 'path' ? 'Local Repo Path' : 'Git Clone URL'}</label>
+                <input
+                  type="text"
+                  value={inputMode === 'path' ? repoPath : repoUrl}
+                  onChange={(e) => (inputMode === 'path' ? setRepoPath(e.target.value) : setRepoUrl(e.target.value))}
+                  placeholder={inputMode === 'path' ? './examples/sample_repo' : 'https://github.com/psf/requests'}
+                  className="w-full bg-surface-950 border border-slate-700 rounded-lg px-3 py-2 text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">Chroma Persistence Directory</label>
+                <input
+                  type="text"
+                  value={persistDir}
+                  onChange={(e) => onPersistDirChange(e.target.value)}
+                  className="w-full bg-surface-950 border border-slate-700 rounded-lg px-3 py-2 text-slate-100"
+                />
+              </div>
             </div>
-          </div>
+          )}
+
+          {uploadProgress !== null && (
+            <div className="space-y-1 text-xs font-mono">
+              <div className="flex justify-between text-slate-400">
+                <span>Uploading ZIP archive...</span>
+                <span className="text-cyan-300">{uploadProgress}%</span>
+              </div>
+              <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+                <div className="h-full bg-indigo-500 transition-all duration-150" style={{ width: `${uploadProgress}%` }} />
+              </div>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <label className="flex items-center gap-2 text-xs font-mono text-slate-300 cursor-pointer">
-              <input type="checkbox" checked={incremental} onChange={(e) => setIncremental(e.target.checked)} />
-              Incremental Indexing (only re-embed added/modified files &amp; prune deleted files)
-            </label>
+            {inputMode === 'zip' ? (
+              <span className="text-[11px] font-mono text-slate-400">
+                Extracts safely to an isolated temp directory, indexes via AST + ChromaDB, and cleans up temp files.
+              </span>
+            ) : (
+              <label className="flex items-center gap-2 text-xs font-mono text-slate-300 cursor-pointer">
+                <input type="checkbox" checked={incremental} onChange={(e) => setIncremental(e.target.checked)} />
+                Incremental Indexing (only re-embed added/modified files &amp; prune deleted files)
+              </label>
+            )}
             <button
               type="submit"
-              disabled={indexing}
+              disabled={indexing || (inputMode === 'zip' && !zipFile)}
               className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold rounded-lg"
             >
-              {indexing ? 'Indexing...' : incremental ? 'Run Incremental Index' : 'Run Clean Full Index'}
+              {indexing
+                ? 'Indexing...'
+                : inputMode === 'zip'
+                ? 'Upload and Index'
+                : incremental
+                ? 'Run Incremental Index'
+                : 'Run Clean Full Index'}
             </button>
           </div>
         </form>
@@ -1975,8 +2169,10 @@ const IndexingHistoryView = ({ persistDir, onPersistDirChange, onIndexCompleted 
               <Badge color={jobStatus.status === 'completed' ? 'emerald' : jobStatus.status === 'failed' ? 'rose' : 'indigo'}>
                 {jobStatus.status.toUpperCase()}
               </Badge>
-              <span className="text-slate-300">Stage: {jobStatus.stage}</span>
-              <span className="text-slate-400">Files: {jobStatus.file_count}</span>
+              {jobStatus.repo_name && <Badge color="cyan">{jobStatus.repo_name}</Badge>}
+              <span className="text-slate-300">Stage: {STAGE_LABELS[jobStatus.stage] || jobStatus.stage}</span>
+              <span className="text-slate-400">Discovered: {jobStatus.files_discovered ?? jobStatus.file_count}</span>
+              <span className="text-slate-400">Indexed: {jobStatus.files_indexed ?? jobStatus.file_count}</span>
               <span className="text-slate-400">Chunks: {jobStatus.chunk_count}</span>
             </div>
             {jobStatus.diff_summary && (

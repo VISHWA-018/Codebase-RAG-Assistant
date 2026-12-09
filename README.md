@@ -140,6 +140,15 @@ python -m src.cli ask "what calls validate_session_token" --persist-dir ./chroma
 
 ---
 
+## Indexing Modes & Render Cloud Compatibility
+
+In **Indexing & History**, CodeMind AI supports three repository sources:
+- **Local Path**: Index a directory on the server filesystem (`POST /api/index`).
+- **GitHub URL**: Shallow-clone and index a public Git repository (`POST /api/index`).
+- **Upload ZIP**: Upload a local `.zip` archive from the browser via `POST /api/index/zip` (`multipart/form-data`), stream-validate size/extension/entries (blocking ZIP Slip, path traversal, symlinks, and ZIP bombs), extract to an isolated temporary directory, run `build_index()`, and clean up temporary extracted files automatically.
+
+> **Render Ephemeral Filesystem Notice**: On Render free/ephemeral instances, temporary upload files, `chroma_db/` vectors, and JSON index artifacts do **not** persist across service restarts or redeployments unless a persistent disk is mounted at `persist_dir`.
+
 ## Testing
 
 ```bash
